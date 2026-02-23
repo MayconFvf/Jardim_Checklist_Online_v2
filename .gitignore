@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+
+# Ambiente / segredos
+.env
+backend/.env
+*.env
+
+# Banco local (sqlite)
+*.db
+backend/app.db
+app.db
+
+# Venv
+venv/
+.venv/
+
+# VSCode
+.vscode/
