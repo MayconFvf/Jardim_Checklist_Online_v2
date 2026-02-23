@@ -1,6 +1,5 @@
 import flet as ft
 from datetime import datetime
-from db import init_db
 from repo import (
     # Ferramentas
     listar_ferramentas,
@@ -35,7 +34,7 @@ def main(page: ft.Page):
     page.title = "Checklist Jardinagem"
     page.padding = 16
 
-    init_db()
+    
 
     # -------------------------
     # Sessão do usuário logado
@@ -137,7 +136,7 @@ def main(page: ft.Page):
                     if not is_admin():
                         toast("Apenas ADMIN pode desativar ferramentas.", error=True)
                         return
-                    desativar_ferramenta(fid)
+                    desativar_ferramenta(fid, usuario)
                     toast("Ferramenta desativada.")
                     render_ferramentas()
                     render_coleta()
@@ -148,7 +147,7 @@ def main(page: ft.Page):
                     if not is_admin():
                         toast("Apenas ADMIN pode reativar ferramentas.", error=True)
                         return
-                    ativar_ferramenta(fid)
+                    ativar_ferramenta(fid, usuario)
                     toast("Ferramenta reativada.")
                     render_ferramentas()
                     render_coleta()
@@ -202,7 +201,7 @@ def main(page: ft.Page):
                 toast("Apenas ADMIN pode adicionar ferramentas.", error=True)
                 return
 
-            criar_ferramenta(nome_ferr.value, cat_ferr.value)
+            criar_ferramenta(nome_ferr.value, cat_ferr.value, usuario)
             nome_ferr.value = ""
             cat_ferr.value = ""
             toast("Ferramenta cadastrada!")
