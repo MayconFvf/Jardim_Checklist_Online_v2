@@ -87,10 +87,22 @@ def main(page: ft.Page):
 
     btn_logout = ft.IconButton(icon=ft.Icons.LOGOUT, tooltip="Sair", on_click=logout)
 
+        # Diagnóstico rápido de API (mostra pra onde o app está apontando)
+    import os
+    from repo import API_BASE_URL  # usa o mesmo valor do repo.py
+
+    api_info = ft.Text(
+        f"API: {API_BASE_URL}",
+        size=11,
+        color=ft.Colors.GREY_600,
+        selectable=True,
+    )
+
     login_view = ft.Column(
         [
             ft.Text("Login", size=22, weight="bold"),
             ft.Text("Entre para continuar.", size=12, color=ft.Colors.GREY_700),
+            api_info,
             ft.Divider(),
             login_user,
             login_pass,
@@ -261,7 +273,7 @@ def main(page: ft.Page):
             page.update()
             return
 
-        usuarios = listar_usuarios()
+        usuarios = listar_usuarios(usuario)
 
         if not usuarios:
             usuarios_list.controls.append(ft.Container(content=ft.Text("Nenhum usuário cadastrado."), padding=12))
@@ -274,7 +286,7 @@ def main(page: ft.Page):
 
             def make_toggle(uid: int):
                 def _toggle(e):
-                    set_usuario_ativo(uid, 1 if e.control.value else 0)
+                    set_usuario_ativo(uid, 1 if e.control.value else 0, usuario)
                     toast("Usuário atualizado!")
                     render_usuarios()
                 return _toggle
@@ -329,7 +341,7 @@ def main(page: ft.Page):
                 toast("Senha deve ter pelo menos 4 caracteres.", error=True)
                 return
 
-            criar_usuario(user, senha, "SUPERVISOR")
+            criar_usuario(user, senha, "SUPERVISOR", usuario)
             toast("Supervisor criado com sucesso!")
 
             novo_user.value = ""
@@ -1199,18 +1211,23 @@ def main(page: ft.Page):
     # Login handler
     # ============================================================
     def do_login(e):
-        u = autenticar((login_user.value or "").strip(), (login_pass.value or "").strip())
-        if not u:
-            toast("Usuário ou senha inválidos.", error=True)
-            return
+        try:
+            u = autenticar((login_user.value or "").strip(), (login_pass.value or "").strip())
 
-        usuario["id"] = u["id"]
-        usuario["username"] = u["username"]
-        usuario["role"] = u["role"]
+            # Se a API devolver algo inesperado
+            if not u or not isinstance(u, dict) or "id" not in u:
+                toast(f"Resposta inválida da API: {u}", error=True)
+                return
 
-        toast(f"Bem-vindo {usuario['username']} ({usuario['role']})")
-        montar_app_pos_login()
+            usuario["id"] = u["id"]
+            usuario["username"] = u["username"]
+            usuario["role"] = u["role"]
 
+            toast(f"Bem-vindo {usuario['username']} ({usuario['role']})")
+            montar_app_pos_login()
+
+        except Exception as ex:
+            toast(f"Falha no login: {ex}", error=True)
     btn_login.on_click = do_login
 
     # ============================================================
