@@ -1,39 +1,35 @@
 # offline_queue.py
 import json
-from datetime import datetime, timezone
+from pathlib import Path
 
-_STORAGE_KEY = "offline_queue_v1"
+_STORAGE_FILE = Path.home() / ".jardim_checklist_offline_queue.json"
 
-def _now_iso():
-    return datetime.now(timezone.utc).isoformat()
-
-def get_all(page) -> list[dict]:
-    raw = page.client_storage.get(_STORAGE_KEY)
-    if not raw:
-        return []
+def _read() -> list[dict]:
     try:
-        data = json.loads(raw)
-        return data if isinstance(data, list) else []
+        if not _STORAGE_FILE.exists():
+            return []
+        return json.loads(_STORAGE_FILE.read_text(encoding="utf-8") or "[]")
     except Exception:
         return []
 
-def save_all(page, items: list[dict]) -> None:
-    page.client_storage.set(_STORAGE_KEY, json.dumps(items, ensure_ascii=False))
+def _write(data: list[dict]) -> None:
+    _STORAGE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-def enqueue(page, item: dict) -> None:
-    q = get_all(page)
-    item.setdefault("created_at", _now_iso())
-    item.setdefault("tries", 0)
-    q.append(item)
-    save_all(page, q)
+def get_all(page=None) -> list[dict]:
+    return _read()
 
-def count(page) -> int:
-    return len(get_all(page))
+def count(page=None) -> int:
+    return len(_read())
 
-def clear(page) -> None:
-    save_all(page, [])
+def enqueue(page, payload: dict) -> None:
+    data = _read()
+    data.append(payload)
+    _write(data)
 
-def remove_indexes(page, indexes_to_remove: set[int]) -> None:
-    q = get_all(page)
-    q2 = [it for i, it in enumerate(q) if i not in indexes_to_remove]
-    save_all(page, q2)
+def remove_indexes(page, indexes: set[int]) -> None:
+    data = _read()
+    new_data = [item for i, item in enumerate(data) if i not in indexes]
+    _write(new_data)
+
+def clear(page=None) -> None:
+    _write([])

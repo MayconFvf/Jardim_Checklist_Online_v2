@@ -54,24 +54,16 @@ def _raise_for_api(r):
 
 import requests
 
-def _request(method: str, url: str, *, json_body=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
+def _request(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
     try:
-        r = SESSION.request(
-            method,
-            url,
-            json=json_body,
-            params=params,
-            headers=headers,
-            timeout=timeout,
-        )
+        r = SESSION.request(method, url, json=json, params=params, headers=headers, timeout=timeout)
         return r
-
     except requests.RequestException as ex:
         if OFFLINE_QUEUE_CB:
             OFFLINE_QUEUE_CB({
                 "method": method,
                 "url": url,
-                "json": json_body,
+                "json": json,
                 "params": params,
                 "headers": headers,
                 "error": str(ex),
