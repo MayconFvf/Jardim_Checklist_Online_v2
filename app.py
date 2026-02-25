@@ -126,7 +126,7 @@ def main(page: ft.Page):
 
         atualizar_badge_sync()
 
-    btn_sync = ft.ElevatedButton("Sincronizar", icon=ft.Icons.SYNC, on_click=lambda e: sync_pending())
+    btn_sync = ft.Button("Sincronizar", icon=ft.Icons.SYNC, on_click=lambda e: sync_pending())
     sync_badge = ft.Container(
         content=ft.Text("", color=ft.Colors.WHITE, size=11, weight="bold"),
         bgcolor=ft.Colors.RED_600,
@@ -623,8 +623,8 @@ def main(page: ft.Page):
             render_lista_ferramentas_coleta()
             toast("Coleta encerrada!")
             page.update()
-        except Exception as ex:
-            toast(str(ex), error=True)
+        except Exception:
+            avisar_offline_profissional()   
 
     btn_encerrar.on_click = on_encerrar_coleta
 
@@ -1342,9 +1342,10 @@ def main(page: ft.Page):
     # ============================================================
     def do_login(e):
         try:
+            print("Tentando login:", login_user.value)
             u = autenticar((login_user.value or "").strip(), (login_pass.value or "").strip())
+            print("Resposta autenticar:", u)
 
-            # Se a API devolver algo inesperado
             if not u or not isinstance(u, dict) or "id" not in u:
                 toast(f"Resposta inválida da API: {u}", error=True)
                 return
@@ -1357,6 +1358,8 @@ def main(page: ft.Page):
             montar_app_pos_login()
 
         except Exception as ex:
+            import traceback
+            traceback.print_exc()
             toast(f"Falha no login: {ex}", error=True)
     btn_login.on_click = do_login
 

@@ -1,32 +1,29 @@
-# repo.py (RAIZ DO APP FLET)
+# repo.py (RAIZ DO APP FLET) - CORRIGIDO
 import os
+import time
 import requests
-from typing import Any
 
 API_BASE_URL = os.getenv("API_BASE_URL", "https://jardim-checklist-api.onrender.com").rstrip("/")
 
-# Session reutilizável (melhor performance e respeita env/proxy se existir)
+# Session reutilizável
 SESSION = requests.Session()
 SESSION.trust_env = True
 
-# Timeouts / retries (Render pode demorar no cold start)
-DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "45"))  # segundos
-DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "2"))   # tentativas extras (além da primeira)
+DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "120"))  # aumentei (Render pode demorar)
+DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "2"))    # tentativas extras além da 1ª
 
-# =========================
-# Helpers
-# =========================
-# repo.py
 OFFLINE_QUEUE_CB = None  # callback que o app.py registra
+
 
 def set_offline_queue_callback(cb):
     global OFFLINE_QUEUE_CB
     OFFLINE_QUEUE_CB = cb
 
+
 def _headers(user: dict | None = None) -> dict:
     h = {
         "accept": "application/json",
-        "Connection": "close",  # ajuda no Windows + event loop
+        # NÃO força Connection: close aqui (pode atrapalhar keep-alive/Cloudflare)
     }
     if user and user.get("id") and user.get("role"):
         h["x-user-id"] = str(user["id"])
@@ -52,29 +49,52 @@ def _raise_for_api(r):
     return data
 
 
-import requests
+def _fake_offline():
+    class _Fake:
+        status_code = 0
+        text = "OFFLINE_QUEUED"
+
+        def json(self):
+            return {"detail": "OFFLINE_QUEUED"}
+
+    return _Fake()
+
 
 def _request(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
-    try:
-        r = SESSION.request(method, url, json=json, params=params, headers=headers, timeout=timeout)
-        return r
-    except requests.RequestException as ex:
-        if OFFLINE_QUEUE_CB:
-            OFFLINE_QUEUE_CB({
+    last_ex = None
+
+    for attempt in range(DEFAULT_RETRIES + 1):
+        try:
+            return SESSION.request(
+                method,
+                url,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+        except requests.RequestException as ex:
+            last_ex = ex
+            # backoff simples
+            if attempt < DEFAULT_RETRIES:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+
+    # Falhou de vez
+    if OFFLINE_QUEUE_CB:
+        OFFLINE_QUEUE_CB(
+            {
                 "method": method,
                 "url": url,
                 "json": json,
                 "params": params,
                 "headers": headers,
-                "error": str(ex),
-            })
-            class _Fake:
-                status_code = 0
-                text = "OFFLINE_QUEUED"
-                def json(self):
-                    return {"detail": "OFFLINE_QUEUED"}
-            return _Fake()
-        raise
+                "error": str(last_ex),
+            }
+        )
+        return _fake_offline()
+
+    raise last_ex
 
 
 # =========================
@@ -82,13 +102,13 @@ def _request(method: str, url: str, *, json=None, params=None, headers=None, tim
 # =========================
 def autenticar(username: str, senha: str) -> dict:
     payload = {"username": username, "senha": senha}
-    r = _request("POST", f"{API_BASE_URL}/login", json_body=payload, headers=_headers(None))
+    r = _request("POST", f"{API_BASE_URL}/login", json=payload, headers=_headers(None))
     return _raise_for_api(r)  # {id, username, role}
 
 
 def criar_usuario(username: str, senha: str, role: str = "SUPERVISOR", user_admin: dict | None = None) -> bool:
     payload = {"username": username, "senha": senha, "role": role}
-    r = _request("POST", f"{API_BASE_URL}/usuarios", json_body=payload, headers=_headers(user_admin))
+    r = _request("POST", f"{API_BASE_URL}/usuarios", json=payload, headers=_headers(user_admin))
     _raise_for_api(r)
     return True
 
@@ -103,7 +123,7 @@ def set_usuario_ativo(user_id: int, ativo: int, user_admin: dict | None = None) 
     r = _request(
         "POST",
         f"{API_BASE_URL}/usuarios/{int(user_id)}/ativo",
-        json_body=payload,
+        json=payload,
         headers=_headers(user_admin),
     )
     _raise_for_api(r)
@@ -125,7 +145,7 @@ def listar_ferramentas(ativas_only: bool = True) -> list[dict]:
 
 def criar_ferramenta(nome: str, categoria: str | None = None, user_admin: dict | None = None) -> bool:
     payload = {"nome": nome, "categoria": categoria}
-    r = _request("POST", f"{API_BASE_URL}/ferramentas", json_body=payload, headers=_headers(user_admin))
+    r = _request("POST", f"{API_BASE_URL}/ferramentas", json=payload, headers=_headers(user_admin))
     _raise_for_api(r)
     return True
 
@@ -153,17 +173,13 @@ def ativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> boo
 # =========================
 # MOVIMENTOS (Coleta/Entrega)
 # =========================
-def criar_movimento(
-    jardineiro_nome: str,
-    supervisor_id: int | None = None,
-    supervisor_nome: str | None = None
-) -> int:
+def criar_movimento(jardineiro_nome: str, supervisor_id: int | None = None, supervisor_nome: str | None = None) -> int:
     payload = {
         "jardineiro_nome": jardineiro_nome,
         "supervisor_id": supervisor_id,
         "supervisor_nome": supervisor_nome,
     }
-    r = _request("POST", f"{API_BASE_URL}/movimentos", json_body=payload, headers=_headers(None))
+    r = _request("POST", f"{API_BASE_URL}/movimentos", json=payload, headers=_headers(None))
     data = _raise_for_api(r)
     return int(data["id"])
 
@@ -182,11 +198,7 @@ def existe_movimento_aberto_para(jardineiro_nome: str) -> bool:
 
 
 def carregar_movimento_aberto(movimento_id: int):
-    r = _request(
-        "GET",
-        f"{API_BASE_URL}/movimentos/aberto/{int(movimento_id)}",
-        headers=_headers(None),
-    )
+    r = _request("GET", f"{API_BASE_URL}/movimentos/aberto/{int(movimento_id)}", headers=_headers(None))
     return _raise_for_api(r)
 
 
@@ -200,7 +212,7 @@ def definir_item_coletado(movimento_id: int, ferramenta_id: int, qtd: int) -> bo
     r = _request(
         "POST",
         f"{API_BASE_URL}/movimentos/{int(movimento_id)}/itens/{int(ferramenta_id)}/coletado",
-        json_body=payload,
+        json=payload,
         headers=_headers(None),
     )
     _raise_for_api(r)
@@ -224,14 +236,23 @@ def listar_itens_coletados(movimento_id: int) -> list[dict]:
 
 def salvar_entregas_do_movimento(movimento_id: int, entregas: dict[int, int]):
     payload = {"entregas": {int(k): int(v) for k, v in entregas.items()}}
-    r = _request("POST", f"{API_BASE_URL}/movimentos/{int(movimento_id)}/entregas", json_body=payload, headers=_headers(None))
-    data = _raise_for_api(r)
-    return data  # True (online) ou "OFFLINE_QUEUED"
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/movimentos/{int(movimento_id)}/entregas",
+        json=payload,
+        headers=_headers(None),
+    )
+    return _raise_for_api(r)  # True (online) ou "OFFLINE_QUEUED"
 
 
 def finalizar_movimento(movimento_id: int, observacao: str | None = None):
     payload = {"observacao": observacao}
-    r = _request("POST", f"{API_BASE_URL}/movimentos/{int(movimento_id)}/finalizar", json_body=payload, headers=_headers(None))
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/movimentos/{int(movimento_id)}/finalizar",
+        json=payload,
+        headers=_headers(None),
+    )
     data = _raise_for_api(r)
     if data == "OFFLINE_QUEUED":
         return "OFFLINE_QUEUED"
@@ -256,17 +277,12 @@ def listar_itens_movimento_detalhado(movimento_id: int) -> list[dict]:
     return _raise_for_api(r)
 
 
-def regularizar_item(
-    movimento_id: int,
-    ferramenta_id: int,
-    qtd_entregue: int | None = None,
-    observacao: str | None = None
-) -> bool:
+def regularizar_item(movimento_id: int, ferramenta_id: int, qtd_entregue: int | None = None, observacao: str | None = None) -> bool:
     payload = {"qtd_entregue": qtd_entregue, "observacao": observacao}
     r = _request(
         "POST",
         f"{API_BASE_URL}/movimentos/{int(movimento_id)}/itens/{int(ferramenta_id)}/regularizar",
-        json_body=payload,
+        json=payload,
         headers=_headers(None),
     )
     _raise_for_api(r)

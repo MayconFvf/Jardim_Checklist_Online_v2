@@ -1,35 +1,48 @@
-# offline_queue.py
-import json
-from pathlib import Path
+# offline_queue.py - COMPATÍVEL (sem depender só de page.client_storage)
 
-_STORAGE_FILE = Path.home() / ".jardim_checklist_offline_queue.json"
+_STORAGE_KEY = "offline_queue_items"
+_mem_fallback = {"items": []}  # fallback em memória (se não tiver storage)
 
-def _read() -> list[dict]:
-    try:
-        if not _STORAGE_FILE.exists():
-            return []
-        return json.loads(_STORAGE_FILE.read_text(encoding="utf-8") or "[]")
-    except Exception:
+
+def _has_client_storage(page) -> bool:
+    return hasattr(page, "client_storage") and page.client_storage is not None
+
+
+def _get_raw(page):
+    if _has_client_storage(page):
+        return page.client_storage.get(_STORAGE_KEY)
+    # fallback
+    return _mem_fallback.get("items")
+
+
+def _set_raw(page, value):
+    if _has_client_storage(page):
+        page.client_storage.set(_STORAGE_KEY, value)
+        return
+    _mem_fallback["items"] = value
+
+
+def get_all(page):
+    raw = _get_raw(page)
+    if not raw:
         return []
+    if isinstance(raw, list):
+        return raw
+    # se vier string/qualquer coisa estranha, tenta normalizar
+    return []
 
-def _write(data: list[dict]) -> None:
-    _STORAGE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-def get_all(page=None) -> list[dict]:
-    return _read()
+def enqueue(page, payload: dict):
+    fila = get_all(page)
+    fila.append(payload)
+    _set_raw(page, fila)
 
-def count(page=None) -> int:
-    return len(_read())
 
-def enqueue(page, payload: dict) -> None:
-    data = _read()
-    data.append(payload)
-    _write(data)
+def count(page) -> int:
+    return len(get_all(page))
 
-def remove_indexes(page, indexes: set[int]) -> None:
-    data = _read()
-    new_data = [item for i, item in enumerate(data) if i not in indexes]
-    _write(new_data)
 
-def clear(page=None) -> None:
-    _write([])
+def remove_indexes(page, indexes: set[int]):
+    fila = get_all(page)
+    nova = [item for i, item in enumerate(fila) if i not in indexes]
+    _set_raw(page, nova)
