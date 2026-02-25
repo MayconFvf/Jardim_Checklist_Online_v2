@@ -105,14 +105,7 @@ def main(page: ft.Page):
         page.update()
 
     def formatar_data_br(dt_str: str | None) -> str:
-        if not dt_str:
-            return "-"
-        # aceita "YYYY-MM-DD HH:MM:SS"
-        try:
-            dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
-            return dt.strftime("%d/%m/%Y %H:%M")
-        except Exception:
-            return dt_str
+        return fmt_dt_br(dt_str) or "-"
 
     # =========================
     # Login / Logout
@@ -876,11 +869,11 @@ def main(page: ft.Page):
         try:
             mv_id = int(mv["id"])
 
-            det_title.value = f"#{mv_id} - {mv.get('jardineiro_nome','-')}"
-            sup = mv.get("supervisor_nome") or "-"
+            det_title.value = f"#{mv_id} - {mv.get('jardineiro_nome','-')}"            
             det_sub.value = (
                 f"Status: {mv.get('status','-')} | "
-                f"Supervisor: {sup} | "
+                f"Aberto por: {mv.get('supervisor_nome') or '-'} | "
+                f"Fechado por: {mv.get('supervisor_nome') or '-'} | "
                 f"Coleta: {formatar_data_br(mv.get('dt_coleta'))} | "
                 f"Entrega: {formatar_data_br(mv.get('dt_entrega'))}"
             )
