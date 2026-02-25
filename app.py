@@ -32,6 +32,9 @@ from repo import (
 # DATETIME HELPERS (UI)
 # =========================
 from datetime import datetime, timezone, timedelta
+import offline_queue as oq
+import repo  # pra registrar callback
+import requests
 
 TZ_BR = timezone(timedelta(hours=-3))  # Brasil (ex.: São Paulo)
 
@@ -84,7 +87,61 @@ def main(page: ft.Page):
     page.padding = 16
 
     
+    def sync_pending():
+        fila = oq.get_all(page)
+        if not fila:
+            toast("Nenhuma pendência para sincronizar.")
+            return
 
+        removidos = set()
+        ok_count = 0
+        fail_count = 0
+
+        for i, item in enumerate(fila):
+            try:
+                # tenta reenviar
+                r = requests.request(
+                    item["method"],
+                    item["url"],
+                    json=item.get("json"),
+                    headers=item.get("headers"),
+                    timeout=25,
+                )
+                if 200 <= r.status_code < 300:
+                    removidos.add(i)
+                    ok_count += 1
+                else:
+                    fail_count += 1
+            except Exception:
+                fail_count += 1
+
+        if removidos:
+            oq.remove_indexes(page, removidos)
+
+        pend = oq.count(page)
+        if fail_count == 0:
+            toast(f"Sincronizado ✅ ({ok_count} enviado). Pendências: {pend}")
+        else:
+            toast(f"Parcial ⚠️ ({ok_count} enviado, {fail_count} falharam). Pendências: {pend}", error=True)
+
+        atualizar_badge_sync()
+
+    btn_sync = ft.ElevatedButton("Sincronizar", icon=ft.Icons.SYNC, on_click=lambda e: sync_pending())
+    sync_badge = ft.Container(
+        content=ft.Text("", color=ft.Colors.WHITE, size=11, weight="bold"),
+        bgcolor=ft.Colors.RED_600,
+        border_radius=999,
+        padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+        visible=False,
+    )
+
+    def atualizar_badge_sync():
+        n = oq.count(page)
+        sync_badge.visible = n > 0
+        sync_badge.content.value = str(n) if n > 0 else ""
+        # opcional: desabilita botão se não tem nada
+        btn_sync.disabled = n == 0
+        page.update()    
     # -------------------------
     # Sessão do usuário logado
     # -------------------------
@@ -103,6 +160,19 @@ def main(page: ft.Page):
             open=True,
         )
         page.update()
+
+    def avisar_offline_profissional():
+        toast(
+            "Conexão instável. Sua ação foi salva no aparelho. "
+            "Quando estiver com internet melhor, toque em “Sincronizar”.",
+            error=True,
+        )
+        atualizar_badge_sync()
+
+    def offline_enqueue(payload: dict):
+        oq.enqueue(page, payload)
+
+    repo.set_offline_queue_callback(offline_enqueue)
 
     def formatar_data_br(dt_str: str | None) -> str:
         return fmt_dt_br(dt_str) or "-"
@@ -769,10 +839,13 @@ def main(page: ft.Page):
             if not mid:
                 toast("Nenhuma coleta carregada.", error=True)
                 return
-            salvar_entregas_do_movimento(mid, entrega_qtd_map)
+            res = salvar_entregas_do_movimento(mid, entrega_qtd_map)
+            if res == "OFFLINE_QUEUED":
+                avisar_offline_profissional()
+                return
             toast("Entrega salva!")
-        except Exception as ex:
-            toast(str(ex), error=True)
+        except Exception:
+            avisar_offline_profissional()
 
     btn_salvar_entrega.on_click = on_salvar_entrega
 
@@ -783,8 +856,17 @@ def main(page: ft.Page):
                 toast("Nenhuma coleta carregada.", error=True)
                 return
 
-            salvar_entregas_do_movimento(mid, entrega_qtd_map)
-            status, faltando = finalizar_movimento(mid, observacao=obs_entrega.value)
+            res1 = salvar_entregas_do_movimento(mid, entrega_qtd_map)
+            if res1 == "OFFLINE_QUEUED":
+                avisar_offline_profissional()
+                return
+
+            res2 = finalizar_movimento(mid, observacao=obs_entrega.value)
+            if res2 == "OFFLINE_QUEUED":
+                avisar_offline_profissional()
+                return
+
+            status, faltando = res2
 
             if status == "OK":
                 toast("Finalizado: Tudo devolvido ✅")
@@ -805,8 +887,8 @@ def main(page: ft.Page):
             render_lista_entrega()
             render_historico()
             page.update()
-        except Exception as ex:
-            toast(str(ex), error=True)
+        except Exception:
+            avisar_offline_profissional()
 
     btn_finalizar.on_click = on_finalizar_entrega
 
@@ -1181,9 +1263,9 @@ def main(page: ft.Page):
         page.appbar = ft.AppBar(
             title=ft.Text(f"Checklist Jardinagem — {usuario.get('username') or ''}"),
             center_title=False,
-            actions=[btn_help, btn_logout],
+            actions=[sync_badge, btn_sync, btn_help, btn_logout]
         )
-
+        atualizar_badge_sync()
         content = ft.Container(expand=True)
         page.add(content)
 
