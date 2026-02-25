@@ -324,7 +324,7 @@ def criar_movimento(data: MovimentoIn):
         row = cur2.fetchone()
         if not row:
             raise HTTPException(status_code=500, detail="Falha ao criar movimento (sem ID retornado).")
-
+        conn.commit()
         return {"id": int(row[0])}
 
 @app.get("/movimentos/abertos")
@@ -341,6 +341,36 @@ def listar_movimentos_abertos():
         )
         return cur.fetchall()
 
+# =========================
+# HISTÓRICO
+# =========================
+@app.get("/movimentos/finalizados")
+def listar_movimentos_finalizados(limit: int = 300):
+    limit = int(limit or 300)
+    if limit <= 0:
+        limit = 300
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                id,
+                jardineiro_nome,
+                dt_coleta,
+                dt_entrega,
+                status,
+                observacao,
+                supervisor_id,
+                supervisor_nome
+            FROM movimentos
+            WHERE status IN ('OK','PENDENTE','REGULARIZADO')
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            (limit,),
+        )
+        return cur.fetchall()
 
 @app.get("/movimentos/{movimento_id}")
 def carregar_movimento_aberto(movimento_id: int):
@@ -507,36 +537,6 @@ def finalizar_movimento(movimento_id: int, data: FinalizarIn):
     return {"status": status, "faltando": faltando}
 
 
-# =========================
-# HISTÓRICO
-# =========================
-@app.get("/movimentos/finalizados")
-def listar_movimentos_finalizados(limit: int = 300):
-    limit = int(limit or 300)
-    if limit <= 0:
-        limit = 300
-
-    with get_conn() as conn:
-        cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute(
-            """
-            SELECT
-                id,
-                jardineiro_nome,
-                dt_coleta,
-                dt_entrega,
-                status,
-                observacao,
-                supervisor_id,
-                supervisor_nome
-            FROM movimentos
-            WHERE status IN ('OK','PENDENTE','REGULARIZADO')
-            ORDER BY id DESC
-            LIMIT %s
-            """,
-            (limit,),
-        )
-        return cur.fetchall()
 
 
 @app.get("/movimentos/{movimento_id}/detalhado")
