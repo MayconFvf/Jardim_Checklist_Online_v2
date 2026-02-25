@@ -294,29 +294,43 @@ def criar_movimento(data: MovimentoIn):
     if not jard:
         raise HTTPException(status_code=400, detail="Informe o nome do jardineiro.")
 
-    with get_conn() as conn:
-        cur = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        with get_conn() as conn:
+            # sempre usar RealDictCursor quando for ler dict
+            cur = conn.cursor(cursor_factory=RealDictCursor)
 
-        # não permitir dois abertos para o mesmo jardineiro
-        cur.execute(
-            "SELECT 1 FROM movimentos WHERE status='ABERTO' AND jardineiro_nome=%s LIMIT 1",
-            (jard,),
-        )
-        if cur.fetchone():
-            raise HTTPException(status_code=400, detail="Já existe uma coleta ABERTA para esse jardineiro.")
+            # não permitir dois abertos para o mesmo jardineiro
+            cur.execute(
+                "SELECT 1 FROM movimentos WHERE status='ABERTO' AND jardineiro_nome=%s LIMIT 1",
+                (jard,),
+            )
+            if cur.fetchone():
+                raise HTTPException(status_code=400, detail="Já existe uma coleta ABERTA para esse jardineiro.")
 
-        cur2 = conn.cursor()
-        cur2.execute(
-            """
-            INSERT INTO movimentos (jardineiro_nome, dt_coleta, status, supervisor_id, supervisor_nome)
-            VALUES (%s, NOW(), 'ABERTO', %s, %s)
-            RETURNING id
-            """,
-            (jard, data.supervisor_id, data.supervisor_nome),
-        )
-        mid = cur2.fetchone()[0]
-        conn.commit()
-        return {"id": int(mid)}
+            # INSERT + RETURNING usando cursor normal (tuple)
+            cur2 = conn.cursor()
+            cur2.execute(
+                """
+                INSERT INTO movimentos (jardineiro_nome, dt_coleta, status, supervisor_id, supervisor_nome)
+                VALUES (%s, NOW(), 'ABERTO', %s, %s)
+                RETURNING id
+                """,
+                (jard, data.supervisor_id, data.supervisor_nome),
+            )
+
+            row = cur2.fetchone()
+            if not row:
+                raise HTTPException(status_code=500, detail="Falha ao criar movimento (sem ID retornado).")
+
+            mid = int(row[0])
+            conn.commit()
+            return {"id": mid}
+
+    except HTTPException:
+        raise
+    except Exception as ex:
+        # Mostra o erro real no response (pra você ver no terminal/curl)
+        raise HTTPException(status_code=500, detail=f"Erro ao criar movimento: {ex}")
 
 
 @app.get("/movimentos/abertos")
