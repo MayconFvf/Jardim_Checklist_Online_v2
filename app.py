@@ -1,5 +1,4 @@
 import flet as ft
-from datetime import datetime
 from repo import (
     # Ferramentas
     listar_ferramentas,
@@ -29,6 +28,56 @@ from repo import (
     recalcular_status_movimento,
 )
 
+# =========================
+# DATETIME HELPERS (UI)
+# =========================
+from datetime import datetime, timezone, timedelta
+
+TZ_BR = timezone(timedelta(hours=-3))  # Brasil (ex.: São Paulo)
+
+def fmt_dt_br(dt_str: str | None) -> str:
+    """
+    Converte strings do Postgres/JSON tipo:
+      '2026-02-25 12:40:28.038402+00'
+      '2026-02-25T12:40:28.038402+00:00'
+    para:
+      '25/02 09:40'
+    """
+    if not dt_str:
+        return ""
+
+    s = str(dt_str).strip()
+
+    # normaliza " " -> "T"
+    s = s.replace(" ", "T")
+
+    # normaliza timezone "+00" (do Postgres) para "+00:00" (ISO)
+    if s.endswith("+00"):
+        s = s + ":00"
+
+    # se tiver microsegundos e timezone colados, o fromisoformat lida bem
+    # se NÃO tiver timezone, vamos assumir UTC
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        # fallback: remove microsegundos se vierem quebrados
+        if "." in s:
+            left, right = s.split(".", 1)
+            # tenta manter timezone se existir
+            if "+" in right:
+                tz = "+" + right.split("+", 1)[1]
+                s2 = left + tz
+            else:
+                s2 = left
+            dt = datetime.fromisoformat(s2)
+        else:
+            dt = datetime.fromisoformat(s)
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    dt_br = dt.astimezone(TZ_BR)
+    return dt_br.strftime("%d/%m/%y %H:%M")
 
 def main(page: ft.Page):
     page.title = "Checklist Jardinagem"
@@ -522,7 +571,10 @@ def main(page: ft.Page):
     def render_dropdown_abertos():
         abertos = listar_movimentos_abertos()
         dropdown_abertos.options = [
-            ft.dropdown.Option(key=str(mv["id"]), text=f"#{mv['id']} - {mv['jardineiro_nome']} ({mv['dt_coleta']}) - {mv.get('supervisor_nome') or ''}")
+            ft.dropdown.Option(
+                key=str(mv["id"]),
+                text=f"{mv.get('jardineiro_nome','-')} — {fmt_dt_br(mv.get('dt_coleta'))} — {mv.get('supervisor_nome') or ''}"
+            )
             for mv in abertos
         ]
         page.update()
@@ -684,7 +736,7 @@ def main(page: ft.Page):
             return
 
         entrega_movimento_id["id"] = mid
-        entrega_status.value = f"Entrega para #{mid} - {mv['jardineiro_nome']} (Coleta: {formatar_data_br(mv.get('dt_coleta'))})"
+        entrega_status.value = f"Entrega para #{mid} - {mv['jardineiro_nome']} (Coleta: {fmt_dt_br(mv.get('dt_coleta'))})"
 
         entrega_qtd_map.clear()
         itens = listar_itens_coletados(mid)
@@ -707,7 +759,10 @@ def main(page: ft.Page):
     def render_dropdown_entrega_abertos():
         abertos = listar_movimentos_abertos()
         dropdown_entrega_abertos.options = [
-            ft.dropdown.Option(key=str(mv["id"]), text=f"#{mv['id']} - {mv['jardineiro_nome']} ({mv['dt_coleta']}) - {mv.get('supervisor_nome') or ''}")
+            ft.dropdown.Option(
+                key=str(mv["id"]),
+                text=f"{mv.get('jardineiro_nome','-')} — {fmt_dt_br(mv.get('dt_coleta'))} — {mv.get('supervisor_nome') or ''}"
+            )
             for mv in abertos
         ]
         if not abertos:
