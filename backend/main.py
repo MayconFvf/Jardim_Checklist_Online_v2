@@ -372,7 +372,7 @@ def listar_movimentos_finalizados(limit: int = 300):
         )
         return cur.fetchall()
 
-@app.get("/movimentos/{movimento_id}")
+@app.get("/movimentos/aberto/{movimento_id}")
 def carregar_movimento_aberto(movimento_id: int):
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)

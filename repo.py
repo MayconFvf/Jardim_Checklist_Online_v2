@@ -158,8 +158,12 @@ def existe_movimento_aberto_para(jardineiro_nome: str) -> bool:
     return any((m.get("jardineiro_nome") or "").strip().lower() == nome for m in abertos)
 
 
-def carregar_movimento_aberto(movimento_id: int) -> dict | None:
-    r = _request("GET", f"{API_BASE_URL}/movimentos/{int(movimento_id)}", headers=_headers(None))
+def carregar_movimento_aberto(movimento_id: int):
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/movimentos/aberto/{int(movimento_id)}",
+        headers=_headers(None),
+    )
     return _raise_for_api(r)
 
 
