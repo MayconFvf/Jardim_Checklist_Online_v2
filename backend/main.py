@@ -2,7 +2,8 @@
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional, Dict, Any, List
 
@@ -14,7 +15,13 @@ from auth import hash_senha
 
 app = FastAPI(title="Jardim Checklist API", version="1.0.0")
 
-
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    # isso garante que você veja o erro no client (curl/flet)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Erro interno: {type(exc).__name__}: {exc}"},
+    )
 # =========================
 # Helpers de auth
 # =========================
@@ -294,44 +301,31 @@ def criar_movimento(data: MovimentoIn):
     if not jard:
         raise HTTPException(status_code=400, detail="Informe o nome do jardineiro.")
 
-    try:
-        with get_conn() as conn:
-            # sempre usar RealDictCursor quando for ler dict
-            cur = conn.cursor(cursor_factory=RealDictCursor)
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
 
-            # não permitir dois abertos para o mesmo jardineiro
-            cur.execute(
-                "SELECT 1 FROM movimentos WHERE status='ABERTO' AND jardineiro_nome=%s LIMIT 1",
-                (jard,),
-            )
-            if cur.fetchone():
-                raise HTTPException(status_code=400, detail="Já existe uma coleta ABERTA para esse jardineiro.")
+        cur.execute(
+            "SELECT 1 FROM movimentos WHERE status='ABERTO' AND jardineiro_nome=%s LIMIT 1",
+            (jard,),
+        )
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail="Já existe uma coleta ABERTA para esse jardineiro.")
 
-            # INSERT + RETURNING usando cursor normal (tuple)
-            cur2 = conn.cursor()
-            cur2.execute(
-                """
-                INSERT INTO movimentos (jardineiro_nome, dt_coleta, status, supervisor_id, supervisor_nome)
-                VALUES (%s, NOW(), 'ABERTO', %s, %s)
-                RETURNING id
-                """,
-                (jard, data.supervisor_id, data.supervisor_nome),
-            )
+        cur2 = conn.cursor()
+        cur2.execute(
+            """
+            INSERT INTO movimentos (jardineiro_nome, dt_coleta, status, supervisor_id, supervisor_nome)
+            VALUES (%s, NOW(), 'ABERTO', %s, %s)
+            RETURNING id
+            """,
+            (jard, data.supervisor_id, data.supervisor_nome),
+        )
 
-            row = cur2.fetchone()
-            if not row:
-                raise HTTPException(status_code=500, detail="Falha ao criar movimento (sem ID retornado).")
+        row = cur2.fetchone()
+        if not row:
+            raise HTTPException(status_code=500, detail="Falha ao criar movimento (sem ID retornado).")
 
-            mid = int(row[0])
-            conn.commit()
-            return {"id": mid}
-
-    except HTTPException:
-        raise
-    except Exception as ex:
-        # Mostra o erro real no response (pra você ver no terminal/curl)
-        raise HTTPException(status_code=500, detail=f"Erro ao criar movimento: {ex}")
-
+        return {"id": int(row[0])}
 
 @app.get("/movimentos/abertos")
 def listar_movimentos_abertos():
