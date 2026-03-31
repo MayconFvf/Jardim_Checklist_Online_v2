@@ -24,21 +24,38 @@ def get_conn():
     finally:
         conn.close()
 
+def ensure_column(cur, table: str, col: str, coldef: str):
+    cur.execute("""
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_name = %s AND column_name = %s
+        LIMIT 1
+    """, (table, col))
+    exists = cur.fetchone()
+    if not exists:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coldef}")
+
 def init_db():
     with get_conn() as conn:
         cur = conn.cursor()
 
-        # ferramentas
+                # ferramentas
         cur.execute("""
         CREATE TABLE IF NOT EXISTS ferramentas (
             id SERIAL PRIMARY KEY,
             nome TEXT NOT NULL UNIQUE,
             categoria TEXT,
+            quantidade_total INTEGER NOT NULL DEFAULT 1,
             ativo INTEGER NOT NULL DEFAULT 1
         );
         """)
+                # migração safe: adiciona quantidade_total se ainda não existir
+        cur.execute("""
+        ALTER TABLE ferramentas
+        ADD COLUMN IF NOT EXISTS quantidade_total INTEGER NOT NULL DEFAULT 1;
+        """)
 
-        # movimentos
+                # movimentos
         cur.execute("""
         CREATE TABLE IF NOT EXISTS movimentos (
             id SERIAL PRIMARY KEY,
@@ -47,8 +64,23 @@ def init_db():
             dt_entrega TEXT,
             status TEXT NOT NULL DEFAULT 'ABERTO',
             observacao TEXT,
+            justificativa_falta TEXT,
             supervisor_id INTEGER,
             supervisor_nome TEXT
+        );
+        """)
+        
+        # alertas para admins
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS alertas_admin (
+            id SERIAL PRIMARY KEY,
+            tipo TEXT NOT NULL,
+            movimento_id INTEGER,
+            jardineiro_nome TEXT,
+            mensagem TEXT NOT NULL,
+            lido INTEGER NOT NULL DEFAULT 0,
+            criado_em TEXT NOT NULL,
+            FOREIGN KEY (movimento_id) REFERENCES movimentos(id) ON DELETE CASCADE
         );
         """)
 
@@ -61,6 +93,14 @@ def init_db():
             role TEXT NOT NULL CHECK (role IN ('ADMIN','SUPERVISOR')),
             ativo INTEGER NOT NULL DEFAULT 1,
             criado_em TEXT
+        );
+        """)
+
+        # configuracoes globais do app
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS configuracoes_app (
+            chave TEXT PRIMARY KEY,
+            valor TEXT NOT NULL
         );
         """)
 
@@ -95,4 +135,17 @@ def init_db():
                 ("admin", hash_senha("1234"), now_iso()),
             )
 
+        cur.execute(
+            """
+            INSERT INTO configuracoes_app (chave, valor)
+            VALUES (%s, %s)
+            ON CONFLICT (chave) DO NOTHING
+            """,
+            ("supervisor_pode_ver_historico", "0"),
+        )
+
+        # migrações seguras
+        ensure_column(cur, "ferramentas", "quantidade_total", "INTEGER NOT NULL DEFAULT 1")
+        ensure_column(cur, "movimentos", "justificativa_falta", "TEXT")
+        
         conn.commit()

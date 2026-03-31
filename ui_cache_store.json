@@ -1,0 +1,291 @@
+{
+  "ui_cache::ferramentas_ativas": [
+    {
+      "id": 6,
+      "nome": "Enxada",
+      "categoria": "Solo",
+      "ativo": 1
+    },
+    {
+      "id": 7,
+      "nome": "Luvas",
+      "categoria": "EPI",
+      "ativo": 1
+    },
+    {
+      "id": 2,
+      "nome": "Pá",
+      "categoria": null,
+      "ativo": 1
+    },
+    {
+      "id": 5,
+      "nome": "Roçadeira 1",
+      "categoria": "Equipamentos",
+      "ativo": 1
+    },
+    {
+      "id": 3,
+      "nome": "Soprador de folhas",
+      "categoria": "Ferramenta",
+      "ativo": 1
+    },
+    {
+      "id": 4,
+      "nome": "Tesoura de poda",
+      "categoria": "Corte",
+      "ativo": 1
+    },
+    {
+      "id": 1,
+      "nome": "Vasoura",
+      "categoria": "Limpeza",
+      "ativo": 1
+    }
+  ],
+  "ui_cache::usuarios_lista": [
+    {
+      "id": 3,
+      "username": "Ricardo",
+      "role": "SUPERVISOR",
+      "ativo": 1,
+      "criado_em": "2026-03-10 13:27:02.345656+00"
+    },
+    {
+      "id": 2,
+      "username": "teste",
+      "role": "SUPERVISOR",
+      "ativo": 1,
+      "criado_em": "2026-02-24 17:14:49.214418+00"
+    },
+    {
+      "id": 1,
+      "username": "admin",
+      "role": "ADMIN",
+      "ativo": 1,
+      "criado_em": "2026-02-23 13:17:22"
+    }
+  ],
+  "ui_cache::movimentos_abertos": [],
+  "ui_cache::movimentos_finalizados_300": [
+    {
+      "id": 23,
+      "jardineiro_nome": "ricardo",
+      "dt_coleta": "2026-03-26 23:49:01.312525+00",
+      "dt_entrega": "2026-03-26 23:49:42.765048+00",
+      "status": "PENDENTE",
+      "observacao": "teste de quantidade de equipamentos",
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 22,
+      "jardineiro_nome": "Ricardo",
+      "dt_coleta": "2026-03-26 23:44:56.737655+00",
+      "dt_entrega": "2026-03-26 23:46:52.05751+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 21,
+      "jardineiro_nome": "Offline - Teste",
+      "dt_coleta": "2026-03-23 14:24:11.560497+00",
+      "dt_entrega": "2026-03-23 14:24:15.083601+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 20,
+      "jardineiro_nome": "Ricardo",
+      "dt_coleta": "2026-03-03 16:25:53.160136+00",
+      "dt_entrega": "2026-03-03 16:26:59.660122+00",
+      "status": "REGULARIZADO",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 19,
+      "jardineiro_nome": "denis",
+      "dt_coleta": "2026-02-26 12:17:20.46873+00",
+      "dt_entrega": "2026-03-17 17:57:53.401843+00",
+      "status": "REGULARIZADO",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 18,
+      "jardineiro_nome": "Chico",
+      "dt_coleta": "2026-02-26 10:41:43.730774+00",
+      "dt_entrega": "2026-03-17 18:17:56.877843+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 17,
+      "jardineiro_nome": "Adelardo",
+      "dt_coleta": "2026-02-25 16:02:19.316311+00",
+      "dt_entrega": "2026-02-25 16:04:05.629795+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 16,
+      "jardineiro_nome": "Josias",
+      "dt_coleta": "2026-02-25 15:56:22.599901+00",
+      "dt_entrega": "2026-02-25 16:02:53.988016+00",
+      "status": "REGULARIZADO",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 15,
+      "jardineiro_nome": "Joao",
+      "dt_coleta": "2026-02-25 14:36:07.983824+00",
+      "dt_entrega": "2026-02-25 14:36:26.196451+00",
+      "status": "REGULARIZADO",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 14,
+      "jardineiro_nome": "Roberto",
+      "dt_coleta": "2026-02-25 13:16:37.069418+00",
+      "dt_entrega": "2026-02-25 13:17:28.001648+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 13,
+      "jardineiro_nome": "Kaio",
+      "dt_coleta": "2026-02-25 13:09:03.340209+00",
+      "dt_entrega": "2026-02-25 13:09:50.145888+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 12,
+      "jardineiro_nome": "Pedro",
+      "dt_coleta": "2026-02-25 12:53:20.669893+00",
+      "dt_entrega": "2026-02-25 12:54:24.319031+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 11,
+      "jardineiro_nome": "Maycon",
+      "dt_coleta": "2026-02-25 12:40:28.038402+00",
+      "dt_entrega": "2026-02-25 12:41:29.135546+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 10,
+      "jardineiro_nome": "Pedro",
+      "dt_coleta": "2026-02-25 12:16:58.832957+00",
+      "dt_entrega": "2026-02-25 12:17:43.3342+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 2,
+      "supervisor_nome": "teste"
+    },
+    {
+      "id": 9,
+      "jardineiro_nome": "Joao",
+      "dt_coleta": "2026-02-25 12:16:23.31723+00",
+      "dt_entrega": "2026-02-25 12:17:27.089263+00",
+      "status": "REGULARIZADO",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 8,
+      "jardineiro_nome": "Maycon",
+      "dt_coleta": "2026-02-25 12:13:38.085438+00",
+      "dt_entrega": "2026-02-25 12:16:01.341268+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "admin"
+    }
+  ],
+  "ui_cache::itens_detalhado_21": [
+    {
+      "movimento_id": 21,
+      "ferramenta_id": 7,
+      "qtd_coletada": 1,
+      "qtd_entregue": 1,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "regularizado_obs": null,
+      "ferramenta_nome": "Luvas",
+      "ferramenta_categoria": "EPI",
+      "status_calc": "OK"
+    },
+    {
+      "movimento_id": 21,
+      "ferramenta_id": 5,
+      "qtd_coletada": 1,
+      "qtd_entregue": 1,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "regularizado_obs": null,
+      "ferramenta_nome": "Roçadeira 1",
+      "ferramenta_categoria": "Equipamentos",
+      "status_calc": "OK"
+    },
+    {
+      "movimento_id": 21,
+      "ferramenta_id": 1,
+      "qtd_coletada": 1,
+      "qtd_entregue": 1,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "regularizado_obs": null,
+      "ferramenta_nome": "Vasoura",
+      "ferramenta_categoria": "Limpeza",
+      "status_calc": "OK"
+    }
+  ],
+  "ui_cache::login_remember": true,
+  "ui_cache::login_username": "admin",
+  "ui_cache::config_supervisor_pode_ver_historico": false,
+  "ui_cache::itens_detalhado_23": [
+    {
+      "movimento_id": 23,
+      "ferramenta_id": 6,
+      "qtd_coletada": 10,
+      "qtd_entregue": 7,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "regularizado_obs": null,
+      "ferramenta_nome": "Enxada",
+      "ferramenta_categoria": "Solo",
+      "status_calc": "FALTANDO"
+    }
+  ]
+}

@@ -12,12 +12,18 @@ SESSION.trust_env = True
 DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "120"))  # aumentei (Render pode demorar)
 DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "2"))    # tentativas extras além da 1ª
 
+OFFLINE_SENTINEL = "OFFLINE_QUEUED"
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 OFFLINE_QUEUE_CB = None  # callback que o app.py registra
 
 
 def set_offline_queue_callback(cb):
     global OFFLINE_QUEUE_CB
     OFFLINE_QUEUE_CB = cb
+
+
+def is_offline_queued(value) -> bool:
+    return value == OFFLINE_SENTINEL
 
 
 def _headers(user: dict | None = None) -> dict:
@@ -33,8 +39,8 @@ def _headers(user: dict | None = None) -> dict:
 
 def _raise_for_api(r):
     # offline fake
-    if getattr(r, "status_code", None) == 0 and getattr(r, "text", "") == "OFFLINE_QUEUED":
-        return "OFFLINE_QUEUED"
+    if getattr(r, "status_code", None) == 0 and getattr(r, "text", "") == OFFLINE_SENTINEL:
+        return OFFLINE_SENTINEL
 
     try:
         data = r.json()
@@ -52,16 +58,57 @@ def _raise_for_api(r):
 def _fake_offline():
     class _Fake:
         status_code = 0
-        text = "OFFLINE_QUEUED"
+        text = OFFLINE_SENTINEL
 
         def json(self):
-            return {"detail": "OFFLINE_QUEUED"}
+            return {"detail": OFFLINE_SENTINEL}
 
     return _Fake()
 
 
-def _request(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
+def _safe_json(r):
+    try:
+        return r.json()
+    except Exception:
+        return None
+
+
+def _detail_text(r) -> str:
+    data = _safe_json(r)
+    if isinstance(data, dict) and "detail" in data:
+        return str(data["detail"])
+    return str(getattr(r, "text", "") or "")
+
+
+def _queue_http_request(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
+    if not OFFLINE_QUEUE_CB:
+        return
+
+    OFFLINE_QUEUE_CB(
+        {
+            "kind": "http",
+            "method": (method or "GET").upper(),
+            "url": url,
+            "json": json,
+            "params": params,
+            "headers": headers,
+            "timeout": timeout,
+        }
+    )
+
+
+def _can_queue_request(method: str, url: str) -> bool:
+    method = (method or "GET").upper()
+    if method not in WRITE_METHODS:
+        return False
+    if str(url or "").rstrip("/").endswith("/login"):
+        return False
+    return True
+
+
+def _request_once(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT, allow_queue=True):
     last_ex = None
+    method = (method or "GET").upper()
 
     for attempt in range(DEFAULT_RETRIES + 1):
         try:
@@ -75,26 +122,255 @@ def _request(method: str, url: str, *, json=None, params=None, headers=None, tim
             )
         except requests.RequestException as ex:
             last_ex = ex
-            # backoff simples
             if attempt < DEFAULT_RETRIES:
                 time.sleep(0.8 * (attempt + 1))
                 continue
 
-    # Falhou de vez
-    if OFFLINE_QUEUE_CB:
-        OFFLINE_QUEUE_CB(
-            {
-                "method": method,
-                "url": url,
-                "json": json,
-                "params": params,
-                "headers": headers,
-                "error": str(last_ex),
-            }
+    if allow_queue and _can_queue_request(method, url) and OFFLINE_QUEUE_CB:
+        _queue_http_request(
+            method,
+            url,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
         )
         return _fake_offline()
 
     raise last_ex
+
+
+def _request(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
+    return _request_once(
+        method,
+        url,
+        json=json,
+        params=params,
+        headers=headers,
+        timeout=timeout,
+        allow_queue=True,
+    )
+
+
+def _request_no_queue(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
+    return _request_once(
+        method,
+        url,
+        json=json,
+        params=params,
+        headers=headers,
+        timeout=timeout,
+        allow_queue=False,
+    )
+
+
+def _sync_http_item(item: dict):
+    method = (item.get("method") or "GET").upper()
+    url = item.get("url")
+
+    if not url:
+        return True, None
+
+    if method == "GET" or str(url).rstrip("/").endswith("/login"):
+        return True, None
+
+    try:
+        r = _request_no_queue(
+            method,
+            url,
+            json=item.get("json"),
+            params=item.get("params"),
+            headers=item.get("headers"),
+            timeout=int(item.get("timeout") or DEFAULT_TIMEOUT),
+        )
+    except requests.RequestException:
+        return False, item
+
+    if 200 <= r.status_code < 300:
+        return True, None
+
+    detail = _detail_text(r).lower()
+    if r.status_code == 400 and method == "POST":
+        if "/ferramentas" in url and ("duplicate" in detail or "unique" in detail or "jÃ¡ existe" in detail):
+            return True, None
+        if "/usuarios" in url and ("duplicate" in detail or "unique" in detail or "jÃ¡ existe" in detail):
+            return True, None
+
+    return False, item
+
+
+def _find_open_movimento_id(jardineiro_nome: str):
+    try:
+        r = _request_no_queue("GET", f"{API_BASE_URL}/movimentos/abertos", headers=_headers(None))
+    except requests.RequestException:
+        return None
+
+    if not (200 <= r.status_code < 300):
+        return None
+
+    movimentos = _raise_for_api(r) or []
+    nome = (jardineiro_nome or "").strip().lower()
+    for mv in movimentos:
+        if (mv.get("jardineiro_nome") or "").strip().lower() == nome:
+            return int(mv["id"])
+    return None
+
+
+def _sync_movimento_itens(movimento_id: int, itens: dict):
+    for fid, qtd in sorted((itens or {}).items(), key=lambda item: int(item[0])):
+        qtd_int = int(qtd or 0)
+        if qtd_int > 0:
+            r = _request_no_queue(
+                "POST",
+                f"{API_BASE_URL}/movimentos/{int(movimento_id)}/itens/{int(fid)}/coletado",
+                json={"qtd": qtd_int},
+                headers=_headers(None),
+            )
+        else:
+            r = _request_no_queue(
+                "DELETE",
+                f"{API_BASE_URL}/movimentos/{int(movimento_id)}/itens/{int(fid)}",
+                headers=_headers(None),
+            )
+
+        if not (200 <= r.status_code < 300):
+            return False
+
+    return True
+
+
+def _sync_movimento_create_with_items(item: dict):
+    current = dict(item)
+    jardineiro_nome = current.get("jardineiro_nome")
+    mid = current.get("server_movimento_id")
+
+    try:
+        if not mid:
+            payload = {
+                "jardineiro_nome": jardineiro_nome,
+                "supervisor_id": current.get("supervisor_id"),
+                "supervisor_nome": current.get("supervisor_nome"),
+            }
+            r = _request_no_queue(
+                "POST",
+                f"{API_BASE_URL}/movimentos",
+                json=payload,
+                headers=_headers(None),
+            )
+            if 200 <= r.status_code < 300:
+                data = _raise_for_api(r)
+                mid = int(data["id"])
+                current["server_movimento_id"] = mid
+            elif r.status_code == 400 and "aberta" in _detail_text(r).lower():
+                mid = _find_open_movimento_id(jardineiro_nome)
+                if not mid:
+                    return False, current
+                current["server_movimento_id"] = mid
+            else:
+                return False, current
+
+        if not _sync_movimento_itens(int(mid), current.get("itens") or {}):
+            return False, current
+
+        entregas = current.get("entregas") or {}
+        if entregas:
+            ok, pending = _sync_movimento_save_entregas(
+                {
+                    "movimento_id": int(mid),
+                    "entregas": entregas,
+                }
+            )
+            if not ok:
+                current["server_movimento_id"] = int(mid)
+                if isinstance(pending, dict) and pending.get("entregas") is not None:
+                    current["entregas"] = pending.get("entregas")
+                return False, current
+
+        if current.get("finalize_after_sync"):
+            try:
+                r = _request_no_queue(
+                    "POST",
+                    f"{API_BASE_URL}/movimentos/{int(mid)}/finalizar",
+                    json={"observacao": current.get("observacao")},
+                    headers=_headers(None),
+                )
+            except requests.RequestException:
+                current["server_movimento_id"] = int(mid)
+                return False, current
+
+            if not (200 <= r.status_code < 300):
+                current["server_movimento_id"] = int(mid)
+                return False, current
+    except requests.RequestException:
+        return False, current
+
+    return True, None
+
+
+def _sync_movimento_set_itens(item: dict):
+    current = dict(item)
+    try:
+        if not _sync_movimento_itens(int(current["movimento_id"]), current.get("itens") or {}):
+            return False, current
+    except requests.RequestException:
+        return False, current
+    return True, None
+
+
+def _sync_movimento_save_entregas(item: dict):
+    current = dict(item)
+    try:
+        r = _request_no_queue(
+            "POST",
+            f"{API_BASE_URL}/movimentos/{int(current['movimento_id'])}/entregas",
+            json={"entregas": {int(k): int(v) for k, v in (current.get('entregas') or {}).items()}},
+            headers=_headers(None),
+        )
+    except requests.RequestException:
+        return False, current
+
+    if 200 <= r.status_code < 300:
+        return True, None
+    return False, current
+
+
+def _sync_movimento_save_and_finalize(item: dict):
+    current = dict(item)
+
+    ok, pending = _sync_movimento_save_entregas(current)
+    if not ok:
+        return False, pending
+
+    try:
+        r = _request_no_queue(
+            "POST",
+            f"{API_BASE_URL}/movimentos/{int(current['movimento_id'])}/finalizar",
+            json={"observacao": current.get("observacao")},
+            headers=_headers(None),
+        )
+    except requests.RequestException:
+        return False, current
+
+    if 200 <= r.status_code < 300:
+        return True, None
+    return False, current
+
+
+def sync_offline_item(item: dict):
+    kind = item.get("kind") or "http"
+
+    if kind == "http":
+        return _sync_http_item(item)
+    if kind == "movimento_create_with_items":
+        return _sync_movimento_create_with_items(item)
+    if kind == "movimento_set_itens":
+        return _sync_movimento_set_itens(item)
+    if kind == "movimento_save_entregas":
+        return _sync_movimento_save_entregas(item)
+    if kind == "movimento_save_and_finalize":
+        return _sync_movimento_save_and_finalize(item)
+
+    return False, item
 
 
 # =========================
@@ -109,7 +385,9 @@ def autenticar(username: str, senha: str) -> dict:
 def criar_usuario(username: str, senha: str, role: str = "SUPERVISOR", user_admin: dict | None = None) -> bool:
     payload = {"username": username, "senha": senha, "role": role}
     r = _request("POST", f"{API_BASE_URL}/usuarios", json=payload, headers=_headers(user_admin))
-    _raise_for_api(r)
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return True
 
 
@@ -126,8 +404,49 @@ def set_usuario_ativo(user_id: int, ativo: int, user_admin: dict | None = None) 
         json=payload,
         headers=_headers(user_admin),
     )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return True
+
+
+def redefinir_senha_usuario(user_id: int, senha: str, user_admin: dict | None = None) -> bool:
+    payload = {"senha": senha}
+    try:
+        r = _request_no_queue(
+            "POST",
+            f"{API_BASE_URL}/usuarios/{int(user_id)}/senha",
+            json=payload,
+            headers=_headers(user_admin),
+        )
+    except requests.RequestException:
+        raise Exception("Sem conexão para redefinir a senha agora. Tente novamente com internet.") from None
     _raise_for_api(r)
     return True
+
+
+def obter_config_historico_supervisor(user: dict | None = None) -> bool:
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/configuracoes/historico-supervisor",
+        headers=_headers(user),
+    )
+    data = _raise_for_api(r) or {}
+    return bool(data.get("habilitado"))
+
+
+def definir_config_historico_supervisor(habilitado: bool, user_admin: dict | None = None):
+    payload = {"habilitado": bool(habilitado)}
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/configuracoes/historico-supervisor",
+        json=payload,
+        headers=_headers(user_admin),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return bool((data or {}).get("habilitado"))
 
 
 # =========================
@@ -143,10 +462,21 @@ def listar_ferramentas(ativas_only: bool = True) -> list[dict]:
     return _raise_for_api(r)
 
 
-def criar_ferramenta(nome: str, categoria: str | None = None, user_admin: dict | None = None) -> bool:
-    payload = {"nome": nome, "categoria": categoria}
+def criar_ferramenta(
+    nome: str,
+    categoria: str | None = None,
+    quantidade_total: int = 1,
+    user_admin: dict | None = None
+) -> bool:
+    payload = {
+        "nome": nome,
+        "categoria": categoria,
+        "quantidade_total": int(quantidade_total),
+    }
     r = _request("POST", f"{API_BASE_URL}/ferramentas", json=payload, headers=_headers(user_admin))
-    _raise_for_api(r)
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return True
 
 
@@ -156,7 +486,9 @@ def desativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> 
         f"{API_BASE_URL}/ferramentas/{int(ferramenta_id)}/desativar",
         headers=_headers(user_admin),
     )
-    _raise_for_api(r)
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return True
 
 
@@ -166,7 +498,9 @@ def ativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> boo
         f"{API_BASE_URL}/ferramentas/{int(ferramenta_id)}/ativar",
         headers=_headers(user_admin),
     )
-    _raise_for_api(r)
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return True
 
 
@@ -181,6 +515,8 @@ def criar_movimento(jardineiro_nome: str, supervisor_id: int | None = None, supe
     }
     r = _request("POST", f"{API_BASE_URL}/movimentos", json=payload, headers=_headers(None))
     data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return int(data["id"])
 
 
@@ -215,7 +551,9 @@ def definir_item_coletado(movimento_id: int, ferramenta_id: int, qtd: int) -> bo
         json=payload,
         headers=_headers(None),
     )
-    _raise_for_api(r)
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return True
 
 
@@ -225,7 +563,9 @@ def remover_item_movimento(movimento_id: int, ferramenta_id: int) -> bool:
         f"{API_BASE_URL}/movimentos/{int(movimento_id)}/itens/{int(ferramenta_id)}",
         headers=_headers(None),
     )
-    _raise_for_api(r)
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return True
 
 
@@ -242,11 +582,21 @@ def salvar_entregas_do_movimento(movimento_id: int, entregas: dict[int, int]):
         json=payload,
         headers=_headers(None),
     )
-    return _raise_for_api(r)  # True (online) ou "OFFLINE_QUEUED"
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return True
 
 
-def finalizar_movimento(movimento_id: int, observacao: str | None = None):
-    payload = {"observacao": observacao}
+def finalizar_movimento(
+    movimento_id: int,
+    observacao: str | None = None,
+    justificativa_falta: str | None = None,
+):
+    payload = {
+        "observacao": observacao,
+        "justificativa_falta": justificativa_falta,
+    }
     r = _request(
         "POST",
         f"{API_BASE_URL}/movimentos/{int(movimento_id)}/finalizar",
@@ -254,42 +604,81 @@ def finalizar_movimento(movimento_id: int, observacao: str | None = None):
         headers=_headers(None),
     )
     data = _raise_for_api(r)
-    if data == "OFFLINE_QUEUED":
-        return "OFFLINE_QUEUED"
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return data["status"], data.get("faltando") or []
 
 
 # =========================
 # HISTÓRICO / REGULARIZAÇÃO
 # =========================
-def listar_movimentos_finalizados(limit: int = 300) -> list[dict]:
+def listar_movimentos_finalizados(limit: int = 300, user: dict | None = None) -> list[dict]:
     r = _request(
         "GET",
         f"{API_BASE_URL}/movimentos/finalizados",
         params={"limit": int(limit)},
-        headers=_headers(None),
+        headers=_headers(user),
     )
     return _raise_for_api(r)
 
 
-def listar_itens_movimento_detalhado(movimento_id: int) -> list[dict]:
-    r = _request("GET", f"{API_BASE_URL}/movimentos/{int(movimento_id)}/detalhado", headers=_headers(None))
+def listar_itens_movimento_detalhado(movimento_id: int, user: dict | None = None) -> list[dict]:
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/movimentos/{int(movimento_id)}/detalhado",
+        headers=_headers(user),
+    )
     return _raise_for_api(r)
 
 
-def regularizar_item(movimento_id: int, ferramenta_id: int, qtd_entregue: int | None = None, observacao: str | None = None) -> bool:
+def regularizar_item(
+    movimento_id: int,
+    ferramenta_id: int,
+    qtd_entregue: int | None = None,
+    observacao: str | None = None,
+    user: dict | None = None,
+) -> bool:
     payload = {"qtd_entregue": qtd_entregue, "observacao": observacao}
     r = _request(
         "POST",
         f"{API_BASE_URL}/movimentos/{int(movimento_id)}/itens/{int(ferramenta_id)}/regularizar",
         json=payload,
-        headers=_headers(None),
+        headers=_headers(user),
     )
-    _raise_for_api(r)
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return True
 
 
-def recalcular_status_movimento(movimento_id: int) -> str | None:
-    r = _request("POST", f"{API_BASE_URL}/movimentos/{int(movimento_id)}/recalcular", headers=_headers(None))
+def recalcular_status_movimento(movimento_id: int, user: dict | None = None) -> str | None:
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/movimentos/{int(movimento_id)}/recalcular",
+        headers=_headers(user),
+    )
     data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
     return data.get("status")
+
+def listar_alertas(somente_nao_lidos: bool = True, user: dict | None = None) -> list[dict]:
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/alertas",
+        params={"somente_nao_lidos": bool(somente_nao_lidos)},
+        headers=_headers(user),
+    )
+    return _raise_for_api(r)
+
+
+def marcar_alerta_como_lido(alerta_id: int, user: dict | None = None) -> bool:
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/alertas/{int(alerta_id)}/ler",
+        headers=_headers(user),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return True
