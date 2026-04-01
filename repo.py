@@ -507,16 +507,16 @@ def ativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> boo
 # SOLICITAÇÕES (JARDINEIRO)
 # =========================
 
-def criar_solicitacao(jardineiro_nome: str, itens: dict[int, int]) -> int:
+def criar_solicitacao(observacao: str, itens: dict[int, int], user: dict | None = None) -> int:
     payload = {
-        "jardineiro_nome": jardineiro_nome,
+        "observacao": (observacao or "").strip(),
         "itens": {int(k): int(v) for k, v in itens.items()},
     }
     r = _request(
         "POST",
         f"{API_BASE_URL}/solicitacoes",
         json=payload,
-        headers=_headers(None),
+        headers=_headers(user),
     )
     data = _raise_for_api(r)
     if is_offline_queued(data):
@@ -524,12 +524,23 @@ def criar_solicitacao(jardineiro_nome: str, itens: dict[int, int]) -> int:
     return int(data["id"])
 
 
-def listar_solicitacoes(status: str = "PENDENTE") -> list[dict]:
+def listar_solicitacoes(status: str | None = None, user: dict | None = None) -> list[dict]:
+    role = (user or {}).get("role")
+
+    if role == "JARDINEIRO":
+        url = f"{API_BASE_URL}/solicitacoes/minhas"
+    else:
+        url = f"{API_BASE_URL}/solicitacoes/pendentes"
+
+    params = {}
+    if status:
+        params["status"] = status
+
     r = _request(
         "GET",
-        f"{API_BASE_URL}/solicitacoes",
-        params={"status": status},
-        headers=_headers(None),
+        url,
+        params=params,
+        headers=_headers(user),
     )
     return _raise_for_api(r)
 

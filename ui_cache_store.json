@@ -59,6 +59,13 @@
   ],
   "ui_cache::usuarios_lista": [
     {
+      "id": 10,
+      "username": "jardineiro1",
+      "role": "SUPERVISOR",
+      "ativo": 0,
+      "criado_em": "2026-04-01 15:16:51.503331+00"
+    },
+    {
       "id": 3,
       "username": "Ricardo",
       "role": "SUPERVISOR",
@@ -71,6 +78,13 @@
       "role": "SUPERVISOR",
       "ativo": 1,
       "criado_em": "2026-02-24 17:14:49.214418+00"
+    },
+    {
+      "id": 13,
+      "username": "jard1",
+      "role": "JARDINEIRO",
+      "ativo": 1,
+      "criado_em": "2026-04-01 15:40:52.046325+00"
     },
     {
       "id": 1,
@@ -298,7 +312,7 @@
     }
   ],
   "ui_cache::login_remember": true,
-  "ui_cache::login_username": "admin",
+  "ui_cache::login_username": "jard1",
   "ui_cache::config_supervisor_pode_ver_historico": false,
   "ui_cache::itens_detalhado_23": [
     {

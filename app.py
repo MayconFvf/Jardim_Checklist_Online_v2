@@ -1461,7 +1461,7 @@ def main(page: ft.Page):
 
             # se seu repo.py ficou com assinatura criar_solicitacao(observacao, itens)
             # use esta linha:
-            solicitacao_id = criar_solicitacao(obs, itens)
+            solicitacao_id = criar_solicitacao(obs, itens, usuario)
 
             # se no seu repo.py você deixou jardineiro_nome na assinatura,
             # troque a linha acima por:
@@ -1599,7 +1599,7 @@ def main(page: ft.Page):
         historico_solicitacoes_list.controls.clear()
 
         try:
-            solicitacoes = listar_solicitacoes()
+            solicitacoes = listar_solicitacoes(user=usuario)
         except Exception as ex:
             historico_solicitacoes_list.controls.append(
                 ft.Container(content=ft.Text(f"Não foi possível carregar as solicitações: {ex}"), padding=12)
@@ -1685,7 +1685,7 @@ def main(page: ft.Page):
         solicitacoes_pendentes_list.controls.clear()
 
         try:
-            solicitacoes = listar_solicitacoes("SOLICITADA")
+            solicitacoes = listar_solicitacoes("SOLICITADA", usuario)
         except Exception as ex:
             solicitacoes_pendentes_list.controls.append(
                 ft.Container(content=ft.Text(f"Erro ao carregar solicitações: {ex}"), padding=12)
