@@ -90,7 +90,7 @@ def init_db():
             id SERIAL PRIMARY KEY,
             username TEXT UNIQUE NOT NULL,
             senha_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK (role IN ('ADMIN','SUPERVISOR')),
+            role TEXT NOT NULL CHECK (role IN ('ADMIN','SUPERVISOR','JARDINEIRO')),
             ativo INTEGER NOT NULL DEFAULT 1,
             criado_em TEXT
         );
@@ -101,6 +101,40 @@ def init_db():
         CREATE TABLE IF NOT EXISTS configuracoes_app (
             chave TEXT PRIMARY KEY,
             valor TEXT NOT NULL
+        );
+        """)
+                # solicitacoes de reserva
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS solicitacoes (
+            id SERIAL PRIMARY KEY,
+            jardineiro_id INTEGER NOT NULL,
+            jardineiro_nome TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'SOLICITADA' CHECK (status IN ('SOLICITADA','APROVADA','CANCELADA','EXPIRADA','CONVERTIDA')),
+            dt_solicitacao TEXT NOT NULL,
+            dt_expiracao TEXT NOT NULL,
+            aprovado_por_id INTEGER,
+            aprovado_por_nome TEXT,
+            dt_aprovacao TEXT,
+            cancelado_por_id INTEGER,
+            cancelado_por_nome TEXT,
+            dt_cancelamento TEXT,
+            motivo_cancelamento TEXT,
+            observacao TEXT,
+            movimento_id INTEGER,
+            FOREIGN KEY (jardineiro_id) REFERENCES usuarios(id),
+            FOREIGN KEY (movimento_id) REFERENCES movimentos(id) ON DELETE SET NULL
+        );
+        """)
+
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS solicitacoes_itens (
+            id SERIAL PRIMARY KEY,
+            solicitacao_id INTEGER NOT NULL,
+            ferramenta_id INTEGER NOT NULL,
+            qtd_solicitada INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(solicitacao_id, ferramenta_id),
+            FOREIGN KEY (solicitacao_id) REFERENCES solicitacoes(id) ON DELETE CASCADE,
+            FOREIGN KEY (ferramenta_id) REFERENCES ferramentas(id)
         );
         """)
 
@@ -144,8 +178,11 @@ def init_db():
             ("supervisor_pode_ver_historico", "0"),
         )
 
-        # migrações seguras
+                # migrações seguras
         ensure_column(cur, "ferramentas", "quantidade_total", "INTEGER NOT NULL DEFAULT 1")
         ensure_column(cur, "movimentos", "justificativa_falta", "TEXT")
+        ensure_column(cur, "movimentos", "solicitacao_id", "INTEGER")
+        ensure_column(cur, "solicitacoes", "observacao", "TEXT")
+        ensure_column(cur, "solicitacoes", "movimento_id", "INTEGER")
         
         conn.commit()

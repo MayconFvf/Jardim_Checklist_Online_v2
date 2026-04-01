@@ -4,43 +4,57 @@
       "id": 6,
       "nome": "Enxada",
       "categoria": "Solo",
-      "ativo": 1
+      "ativo": 1,
+      "quantidade_total": 1
     },
     {
       "id": 7,
       "nome": "Luvas",
       "categoria": "EPI",
-      "ativo": 1
+      "ativo": 1,
+      "quantidade_total": 1
     },
     {
       "id": 2,
       "nome": "Pá",
       "categoria": null,
-      "ativo": 1
+      "ativo": 1,
+      "quantidade_total": 1
     },
     {
       "id": 5,
       "nome": "Roçadeira 1",
       "categoria": "Equipamentos",
-      "ativo": 1
+      "ativo": 1,
+      "quantidade_total": 1
     },
     {
       "id": 3,
       "nome": "Soprador de folhas",
       "categoria": "Ferramenta",
-      "ativo": 1
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 8,
+      "nome": "Tesoura",
+      "categoria": "Poda",
+      "ativo": 1,
+      "quantidade_total": 7
     },
     {
       "id": 4,
       "nome": "Tesoura de poda",
       "categoria": "Corte",
-      "ativo": 1
+      "ativo": 1,
+      "quantidade_total": 1
     },
     {
       "id": 1,
       "nome": "Vasoura",
       "categoria": "Limpeza",
-      "ativo": 1
+      "ativo": 1,
+      "quantidade_total": 1
     }
   ],
   "ui_cache::usuarios_lista": [
@@ -66,7 +80,20 @@
       "criado_em": "2026-02-23 13:17:22"
     }
   ],
-  "ui_cache::movimentos_abertos": [],
+  "ui_cache::movimentos_abertos": [
+    {
+      "id": 25,
+      "jardineiro_nome": "Maria",
+      "dt_coleta": "2026-03-31 19:37:56.888474+00",
+      "supervisor_nome": "admin"
+    },
+    {
+      "id": 24,
+      "jardineiro_nome": "Joao 2",
+      "dt_coleta": "2026-03-31 18:41:16.984749+00",
+      "supervisor_nome": "admin"
+    }
+  ],
   "ui_cache::movimentos_finalizados_300": [
     {
       "id": 23,
@@ -286,6 +313,67 @@
       "ferramenta_nome": "Enxada",
       "ferramenta_categoria": "Solo",
       "status_calc": "FALTANDO"
+    }
+  ],
+  "ui_cache::itens_movimento_24": [
+    {
+      "movimento_id": 24,
+      "ferramenta_id": 3,
+      "qtd_coletada": 1,
+      "qtd_entregue": 0,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "regularizado_obs": null,
+      "ferramenta_nome": "Soprador de folhas",
+      "ferramenta_categoria": "Ferramenta"
+    },
+    {
+      "movimento_id": 24,
+      "ferramenta_id": 8,
+      "qtd_coletada": 7,
+      "qtd_entregue": 0,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "regularizado_obs": null,
+      "ferramenta_nome": "Tesoura",
+      "ferramenta_categoria": "Poda"
+    }
+  ],
+  "ui_cache::movimento_aberto_24": {
+    "id": 24,
+    "jardineiro_nome": "Joao 2",
+    "dt_coleta": "2026-03-31 18:41:16.984749+00",
+    "dt_entrega": null,
+    "status": "ABERTO",
+    "observacao": null,
+    "supervisor_id": 1,
+    "supervisor_nome": "admin",
+    "justificativa_falta": null
+  },
+  "ui_cache::itens_coletados_24": [
+    {
+      "movimento_id": 24,
+      "ferramenta_id": 3,
+      "qtd_coletada": 1,
+      "qtd_entregue": 0,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "ferramenta_nome": "Soprador de folhas",
+      "ferramenta_categoria": "Ferramenta"
+    },
+    {
+      "movimento_id": 24,
+      "ferramenta_id": 8,
+      "qtd_coletada": 7,
+      "qtd_entregue": 0,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "ferramenta_nome": "Tesoura",
+      "ferramenta_categoria": "Poda"
     }
   ]
 }

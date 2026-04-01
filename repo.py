@@ -503,6 +503,86 @@ def ativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> boo
         return OFFLINE_SENTINEL
     return True
 
+# =========================
+# SOLICITAÇÕES (JARDINEIRO)
+# =========================
+
+def criar_solicitacao(jardineiro_nome: str, itens: dict[int, int]) -> int:
+    payload = {
+        "jardineiro_nome": jardineiro_nome,
+        "itens": {int(k): int(v) for k, v in itens.items()},
+    }
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/solicitacoes",
+        json=payload,
+        headers=_headers(None),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return int(data["id"])
+
+
+def listar_solicitacoes(status: str = "PENDENTE") -> list[dict]:
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/solicitacoes",
+        params={"status": status},
+        headers=_headers(None),
+    )
+    return _raise_for_api(r)
+
+
+def aprovar_solicitacao(solicitacao_id: int, user: dict | None = None) -> int:
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/solicitacoes/{int(solicitacao_id)}/aprovar",
+        headers=_headers(user),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return int(data["movimento_id"])
+
+
+def cancelar_solicitacao(solicitacao_id: int, user: dict | None = None) -> bool:
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/solicitacoes/{int(solicitacao_id)}/cancelar",
+        headers=_headers(user),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return True
+
+def listar_itens_solicitacao(solicitacao_id: int, user: dict | None = None) -> list[dict]:
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/solicitacoes/{int(solicitacao_id)}/itens",
+        headers=_headers(user),
+    )
+    return _raise_for_api(r)
+
+
+def remover_item_solicitacao(
+    solicitacao_id: int,
+    ferramenta_id: int,
+    observacao: str,
+    user: dict | None = None,
+):
+    payload = {"observacao": (observacao or "").strip()}
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/solicitacoes/{int(solicitacao_id)}/itens/{int(ferramenta_id)}/remover",
+        json=payload,
+        headers=_headers(user),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return data
 
 # =========================
 # MOVIMENTOS (Coleta/Entrega)

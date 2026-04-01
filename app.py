@@ -28,6 +28,13 @@ from repo import (
     listar_itens_movimento_detalhado,
     regularizar_item,
     recalcular_status_movimento,
+        # Solicitações
+    criar_solicitacao,
+    listar_solicitacoes,
+    aprovar_solicitacao,
+    cancelar_solicitacao,
+    listar_itens_solicitacao,
+    remover_item_solicitacao,
 )
 
 # =========================
@@ -1106,11 +1113,12 @@ def main(page: ft.Page):
     nova_senha = ft.TextField(label="Senha", password=True, can_reveal_password=True, expand=True)
     novo_role = ft.Dropdown(
         label="Tipo de acesso",
+        width=220,
         value="SUPERVISOR",
-        width=180,
         options=[
             ft.dropdown.Option("SUPERVISOR"),
             ft.dropdown.Option("ADMIN"),
+            ft.dropdown.Option("JARDINEIRO"),
         ],
     )
     senha_reset_user = {"id": None, "username": None}
@@ -1296,7 +1304,7 @@ def main(page: ft.Page):
             if len(senha) < 4:
                 toast("Senha deve ter pelo menos 4 caracteres.", error=True)
                 return
-            if role not in ("SUPERVISOR", "ADMIN"):
+            if role not in ("SUPERVISOR", "ADMIN", "JARDINEIRO"):
                 toast("Selecione um tipo de acesso válido.", error=True)
                 return
 
@@ -1329,6 +1337,430 @@ def main(page: ft.Page):
         ],
     )
 
+    # ============================================================
+    # VIEW: Solicitações (JARDINEIRO + Aprovação)
+    # ============================================================
+    solicitacao_obs_obra = ft.TextField(
+        label="Observação da obra",
+        hint_text="Ex: Condomínio Alpha - poda externa",
+        multiline=True,
+        min_lines=2,
+        max_lines=4,
+    )
+
+    solicitacao_busca = ft.TextField(
+        label="Pesquisar ferramenta",
+        hint_text="Digite o nome da ferramenta",
+        prefix_icon=ft.Icons.SEARCH,
+        expand=True,
+    )
+
+    solicitacao_qtd_map = {}
+    solicitacao_ferramentas_list = ft.Column(spacing=8)
+    btn_enviar_solicitacao = ft.Button("Enviar solicitação", icon=ft.Icons.SEND)
+
+    historico_solicitacoes_list = ft.Column(spacing=8)
+
+    solicitacoes_pendentes_list = ft.Column(spacing=8)
+
+    def limpar_solicitacao_form():
+        solicitacao_obs_obra.value = ""
+        solicitacao_busca.value = ""
+        solicitacao_qtd_map.clear()
+
+    def render_lista_ferramentas_solicitacao():
+        solicitacao_ferramentas_list.controls.clear()
+
+        try:
+            ferramentas = listar_ferramentas_cached(ativas_only=True)
+        except Exception:
+            ferramentas = []
+
+        texto_busca = (solicitacao_busca.value or "").strip().lower()
+        if texto_busca:
+            ferramentas = [
+                f for f in ferramentas
+                if texto_busca in (f.get("nome") or "").lower()
+                or texto_busca in (f.get("categoria") or "").lower()
+            ]
+
+        if not ferramentas:
+            solicitacao_ferramentas_list.controls.append(
+                ft.Container(
+                    content=ft.Text("Nenhuma ferramenta disponível para solicitar."),
+                    padding=12,
+                )
+            )
+            page.update()
+            return
+
+        for f in ferramentas:
+            fid = int(f["id"])
+            qtd_atual = int(solicitacao_qtd_map.get(fid, 0))
+            qtd_txt = ft.Text(str(qtd_atual), width=30, text_align=ft.TextAlign.CENTER)
+
+            def make_plus(fid_local: int, txt: ft.Text):
+                def _plus(e):
+                    solicitacao_qtd_map[fid_local] = int(solicitacao_qtd_map.get(fid_local, 0)) + 1
+                    txt.value = str(solicitacao_qtd_map[fid_local])
+                    page.update()
+                return _plus
+
+            def make_minus(fid_local: int, txt: ft.Text):
+                def _minus(e):
+                    novo = max(0, int(solicitacao_qtd_map.get(fid_local, 0)) - 1)
+                    solicitacao_qtd_map[fid_local] = novo
+                    txt.value = str(novo)
+                    page.update()
+                return _minus
+
+            subtitle = f"{f.get('categoria') or 'Sem categoria'} • Estoque total: {int(f.get('quantidade_total') or 0)}"
+
+            solicitacao_ferramentas_list.controls.append(
+                ft.Container(
+                    content=ft.Row(
+                        [
+                            ft.Column(
+                                [
+                                    ft.Text(f["nome"], weight="bold"),
+                                    ft.Text(subtitle, size=12, color=ft.Colors.GREY_600),
+                                ],
+                                expand=True,
+                                spacing=2,
+                            ),
+                            ft.IconButton(icon=ft.Icons.REMOVE, on_click=make_minus(fid, qtd_txt)),
+                            qtd_txt,
+                            ft.IconButton(icon=ft.Icons.ADD, on_click=make_plus(fid, qtd_txt)),
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    padding=12,
+                    border=ft.Border.all(1, ft.Colors.GREY_200),
+                    border_radius=12,
+                )
+            )
+
+        page.update()
+
+    solicitacao_busca.on_change = lambda e: render_lista_ferramentas_solicitacao()
+
+    def on_enviar_solicitacao(e):
+        try:
+            itens = {
+                int(fid): int(qtd)
+                for fid, qtd in solicitacao_qtd_map.items()
+                if int(qtd or 0) > 0
+            }
+
+            if not itens:
+                toast("Selecione ao menos 1 ferramenta.", error=True)
+                return
+
+            obs = (solicitacao_obs_obra.value or "").strip()
+
+            # se seu repo.py ficou com assinatura criar_solicitacao(observacao, itens)
+            # use esta linha:
+            solicitacao_id = criar_solicitacao(obs, itens)
+
+            # se no seu repo.py você deixou jardineiro_nome na assinatura,
+            # troque a linha acima por:
+            # solicitacao_id = criar_solicitacao(usuario["username"], itens)
+
+            toast(f"Solicitação enviada com sucesso! #{solicitacao_id}")
+            limpar_solicitacao_form()
+            render_lista_ferramentas_solicitacao()
+            render_historico_solicitacoes()
+            page.update()
+
+        except Exception as ex:
+            toast(str(ex), error=True)
+    def abrir_detalhe_solicitacao(sol: dict, modo_admin: bool = False):
+        detalhes_list = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO)
+
+        def fechar_dlg(e=None):
+            dlg.open = False
+            page.update()
+
+        def recarregar():
+            try:
+                itens = listar_itens_solicitacao(int(sol["id"]), usuario)
+            except Exception as ex:
+                detalhes_list.controls = [ft.Text(f"Erro ao carregar itens: {ex}", color=ft.Colors.RED_400)]
+                page.update()
+                return
+
+            detalhes_list.controls.clear()
+
+            if not itens:
+                detalhes_list.controls.append(
+                    ft.Text("Sem itens nessa solicitação.", color=ft.Colors.GREY_700)
+                )
+            else:
+                for it in itens:
+                    fid = int(it["ferramenta_id"])
+                    nome = it.get("ferramenta_nome") or f"Ferramenta #{fid}"
+                    cat = it.get("ferramenta_categoria") or "Sem categoria"
+                    qtd = int(it.get("qtd_solicitada") or 0)
+
+                    actions = ft.Row([], alignment=ft.MainAxisAlignment.END)
+
+                    if modo_admin and sol.get("status") == "SOLICITADA":
+                        def make_remover(fid_local: int, nome_local: str):
+                            def _remover(e):
+                                obs = (campo_obs_remocao.value or "").strip()
+                                if not obs:
+                                    toast("Informe a observação antes de remover o item.", error=True)
+                                    return
+                                try:
+                                    remover_item_solicitacao(int(sol["id"]), fid_local, obs, usuario)
+                                    toast(f"Item '{nome_local}' removido.")
+                                    recarregar()
+                                    render_solicitacoes_pendentes()
+                                except Exception as ex:
+                                    toast(str(ex), error=True)
+                            return _remover
+
+                        actions = ft.Row(
+                            [
+                                ft.Button(
+                                    "Remover item",
+                                    icon=ft.Icons.DELETE_OUTLINE,
+                                    on_click=make_remover(fid, nome),
+                                )
+                            ],
+                            alignment=ft.MainAxisAlignment.END,
+                        )
+
+                    detalhes_list.controls.append(
+                        ft.Container(
+                            padding=12,
+                            border=ft.Border.all(1, ft.Colors.GREY_200),
+                            border_radius=12,
+                            content=ft.Column(
+                                [
+                                    ft.Text(nome, weight="bold"),
+                                    ft.Text(cat, size=12, color=ft.Colors.GREY_600),
+                                    ft.Text(f"Quantidade solicitada: {qtd}", size=12),
+                                    actions,
+                                ],
+                                spacing=6,
+                            ),
+                        )
+                    )
+
+            page.update()
+
+        campo_obs_remocao = ft.TextField(
+            label="Observação para remover item",
+            hint_text="Ex: Sem estoque suficiente / item não autorizado",
+            multiline=True,
+            min_lines=2,
+            max_lines=3,
+            visible=modo_admin and sol.get("status") == "SOLICITADA",
+        )
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(f"Solicitação #{sol.get('id')}"),
+            content=ft.Container(
+                width=580,
+                height=560,
+                content=ft.Column(
+                    [
+                        ft.Text(f"Status: {sol.get('status') or '-'}"),
+                        ft.Text(f"Jardineiro: {sol.get('jardineiro_nome') or '-'}"),
+                        ft.Text(f"Obra: {sol.get('observacao') or '-'}"),
+                        ft.Text(f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}"),
+                        ft.Text(f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}"),
+                        ft.Text(f"Aprovado por: {sol.get('aprovado_por_nome') or '-'}"),
+                        ft.Text(f"Aprovado em: {formatar_data_br(sol.get('dt_aprovacao'))}"),
+                        campo_obs_remocao,
+                        ft.Divider(),
+                        detalhes_list,
+                    ],
+                    spacing=8,
+                    scroll=ft.ScrollMode.AUTO,
+                ),
+            ),
+            actions=[ft.TextButton("Fechar", on_click=fechar_dlg)],
+        )
+
+        page.overlay.append(dlg)
+        dlg.open = True
+        recarregar()
+        page.update()
+
+    def fechar_dialogo_temp(dlg):
+        dlg.open = False
+        page.update()
+
+    def render_historico_solicitacoes():
+        historico_solicitacoes_list.controls.clear()
+
+        try:
+            solicitacoes = listar_solicitacoes()
+        except Exception as ex:
+            historico_solicitacoes_list.controls.append(
+                ft.Container(content=ft.Text(f"Não foi possível carregar as solicitações: {ex}"), padding=12)
+            )
+            page.update()
+            return
+
+        if not solicitacoes:
+            historico_solicitacoes_list.controls.append(
+                ft.Container(content=ft.Text("Nenhuma solicitação encontrada."), padding=12)
+            )
+            page.update()
+            return
+
+        for sol in solicitacoes:
+            status = sol.get("status") or "-"
+            badge_bg = ft.Colors.BLUE_600
+            if status == "CONVERTIDA":
+                badge_bg = ft.Colors.GREEN_600
+            elif status in ("CANCELADA", "EXPIRADA"):
+                badge_bg = ft.Colors.RED_600
+
+            badge = ft.Container(
+                padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                bgcolor=badge_bg,
+                border_radius=999,
+                content=ft.Text(status, color=ft.Colors.WHITE, size=11, weight="bold"),
+            )
+
+            def make_open(sol_local):
+                def _open(e):
+                    abrir_detalhe_solicitacao(sol_local, modo_admin=False)
+                return _open
+
+            historico_solicitacoes_list.controls.append(
+                ft.Container(
+                    padding=4,
+                    content=ft.ListTile(
+                        title=ft.Text(f"#{sol.get('id')} - {sol.get('observacao') or 'Sem observação'}", weight="bold"),
+                        subtitle=ft.Column(
+                            [
+                                ft.Text(f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}", size=12, color=ft.Colors.GREY_600),
+                                ft.Text(f"Aprovado por: {sol.get('aprovado_por_nome') or '-'}", size=12, color=ft.Colors.GREY_600),
+                                ft.Text(f"Aprovado em: {formatar_data_br(sol.get('dt_aprovacao'))}", size=12, color=ft.Colors.GREY_600),
+                            ],
+                            spacing=0,
+                        ),
+                        trailing=badge,
+                        on_click=make_open(sol),
+                    ),
+                )
+            )
+
+        page.update()
+
+    solicitacao_view = criar_aba_rolavel(
+        [
+            ft.Text("Solicitação", size=22, weight="bold"),
+            ft.Text("Selecione as ferramentas e informe a obra antes de enviar.", size=12, color=ft.Colors.GREY_700),
+            ft.Divider(),
+            solicitacao_obs_obra,
+            solicitacao_busca,
+            ft.Divider(),
+            ft.Text("Ferramentas para solicitar", weight="bold"),
+            solicitacao_ferramentas_list,
+            ft.Divider(),
+            btn_enviar_solicitacao,
+        ],
+    )
+
+    historico_solicitacoes_view = criar_aba_rolavel(
+        [
+            ft.Text("Histórico de solicitações", size=22, weight="bold"),
+            ft.Text("Aqui aparecem todas as suas solicitações com status e aprovação.", size=12, color=ft.Colors.GREY_700),
+            ft.Divider(),
+            historico_solicitacoes_list,
+        ],
+    )
+
+    btn_enviar_solicitacao.on_click = on_enviar_solicitacao
+
+    def render_solicitacoes_pendentes():
+        solicitacoes_pendentes_list.controls.clear()
+
+        try:
+            solicitacoes = listar_solicitacoes("SOLICITADA")
+        except Exception as ex:
+            solicitacoes_pendentes_list.controls.append(
+                ft.Container(content=ft.Text(f"Erro ao carregar solicitações: {ex}"), padding=12)
+            )
+            page.update()
+            return
+
+        if not solicitacoes:
+            solicitacoes_pendentes_list.controls.append(
+                ft.Container(content=ft.Text("Nenhuma solicitação pendente."), padding=12)
+            )
+            page.update()
+            return
+
+        for sol in solicitacoes:
+            def make_aprovar(sol_id):
+                def _aprovar(e):
+                    try:
+                        movimento_id = aprovar_solicitacao(int(sol_id), usuario)
+                        toast(f"Solicitação aprovada! Movimento #{movimento_id} criado.")
+                        render_solicitacoes_pendentes()
+                        render_dropdown_abertos()
+                    except Exception as ex:
+                        toast(str(ex), error=True)
+                return _aprovar
+
+            def make_cancelar(sol_id):
+                def _cancelar(e):
+                    try:
+                        cancelar_solicitacao(int(sol_id), usuario)
+                        toast("Solicitação cancelada.")
+                        render_solicitacoes_pendentes()
+                    except Exception as ex:
+                        toast(str(ex), error=True)
+                return _cancelar
+
+            solicitacoes_pendentes_list.controls.append(
+                ft.Container(
+                    padding=12,
+                    border=ft.Border.all(1, ft.Colors.GREY_200),
+                    border_radius=12,
+                    content=ft.Column(
+                        [
+                            ft.Text(f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}", weight="bold"),
+                            ft.Text(f"Obra: {sol.get('observacao') or '-'}", size=12, color=ft.Colors.GREY_600),
+                            ft.Text(f"Solicitada em: {formatar_data_br(sol.get('dt_solicitacao'))}", size=12, color=ft.Colors.GREY_600),
+                            ft.Text(f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}", size=12, color=ft.Colors.GREY_600),
+                            ft.Row(
+                                [
+                                    ft.Button(
+                                        "Detalhes",
+                                        icon=ft.Icons.VISIBILITY,
+                                        on_click=lambda e, sol_local=sol: abrir_detalhe_solicitacao(sol_local, modo_admin=True),
+                                    ),
+                                    ft.Button("Aprovar", icon=ft.Icons.CHECK, on_click=make_aprovar(sol.get("id"))),
+                                    ft.Button("Cancelar", icon=ft.Icons.CLOSE, on_click=make_cancelar(sol.get("id"))),
+                                ]
+                            ),
+                        ],
+                        spacing=8,
+                    ),
+                )
+            )
+
+        page.update()
+
+    solicitacoes_pendentes_view = criar_aba_rolavel(
+        [
+            ft.Text("Solicitações", size=22, weight="bold"),
+            ft.Text("Analise e aprove as solicitações dos jardineiros.", size=12, color=ft.Colors.GREY_700),
+            ft.Divider(),
+            solicitacoes_pendentes_list,
+        ],
+    )
+    
     # ============================================================
     # VIEW: Coleta (Check-out)
     # ============================================================
@@ -1381,6 +1813,7 @@ def main(page: ft.Page):
 
     def render_lista_ferramentas_coleta():
         ferramentas_coleta_list.controls.clear()
+
         try:
             ferramentas = listar_ferramentas_cached(ativas_only=True)
         except Exception:
@@ -1408,15 +1841,77 @@ def main(page: ft.Page):
             page.update()
             return
 
+        # movimentos abertos no servidor
+        try:
+            movimentos_abertos = listar_movimentos_abertos_cached()
+        except Exception:
+            movimentos_abertos = []
+
+        # movimentos offline abertos
+        try:
+            offline_abertos = listar_movimentos_offline_local(include_finalizados=False)
+        except Exception:
+            offline_abertos = []
+
+        movimento_atual_id = str(coleta_movimento_id["id"])
+
+        # reserva total por ferramenta em OUTROS movimentos abertos
+        reservado_outros = {}
+
+        # servidor
+        for mv in movimentos_abertos:
+            mv_id = str(mv.get("id"))
+            if mv_id == movimento_atual_id:
+                continue
+
+            try:
+                itens_mv = listar_itens_movimento_cached(int(mv["id"]))
+            except Exception:
+                itens_mv = []
+
+            for it in itens_mv:
+                fid = int(it.get("ferramenta_id") or 0)
+                qtd = int(it.get("qtd_coletada") or 0)
+                if fid <= 0 or qtd <= 0:
+                    continue
+                reservado_outros[fid] = reservado_outros.get(fid, 0) + qtd
+
+        # offline
+        for mv in offline_abertos:
+            local_id = str(mv.get("local_id") or "")
+            if local_id and local_id == movimento_atual_id:
+                continue
+
+            itens_mv = normalizar_mapa_int(mv.get("itens"))
+            for fid, qtd in itens_mv.items():
+                fid = int(fid)
+                qtd = int(qtd or 0)
+                if fid <= 0 or qtd <= 0:
+                    continue
+                reservado_outros[fid] = reservado_outros.get(fid, 0) + qtd
+
         for f in ferramentas:
-            fid = f["id"]
+            fid = int(f["id"])
             qtd_atual = int(qtd_map.get(fid, 0))
+            qtd_total = int(f.get("quantidade_total") or 0)
+            reservado = int(reservado_outros.get(fid, 0))
+
+            disponivel_real = max(0, qtd_total - reservado)
+            limite_para_esse_movimento = max(0, disponivel_real + qtd_atual)
+
             qtd_txt = ft.Text(str(qtd_atual), width=30, text_align=ft.TextAlign.CENTER)
 
-            def make_plus(fid_local: int, txt: ft.Text):
+            def make_plus(fid_local: int, txt: ft.Text, limite_local: int):
                 def _plus(e):
-                    qtd_map[fid_local] = int(qtd_map.get(fid_local, 0)) + 1
-                    txt.value = str(qtd_map[fid_local])
+                    atual = int(qtd_map.get(fid_local, 0))
+                    novo = min(limite_local, atual + 1)
+
+                    if novo == atual and atual >= limite_local:
+                        toast("Quantidade máxima disponível já atingida para esta ferramenta.", error=True)
+                        return
+
+                    qtd_map[fid_local] = novo
+                    txt.value = str(novo)
                     page.update()
                 return _plus
 
@@ -1428,20 +1923,29 @@ def main(page: ft.Page):
                     page.update()
                 return _minus
 
+            info_estoque = ft.Text(
+                f"Categoria: {f.get('categoria') or 'Sem categoria'} • Total: {qtd_total} • Em uso: {reservado} • Disponível: {max(0, qtd_total - reservado)}",
+                size=11,
+                color=ft.Colors.GREY_600,
+            )
+
             row = ft.Container(
                 content=ft.Row(
                     [
                         ft.Column(
                             [
                                 ft.Text(f["nome"], weight="bold"),
-                                ft.Text((f.get("categoria") or "Sem categoria"), size=12, color=ft.Colors.GREY_600),
+                                info_estoque,
                             ],
                             expand=True,
                             spacing=2,
                         ),
                         ft.IconButton(icon=ft.Icons.REMOVE, on_click=make_minus(fid, qtd_txt)),
                         qtd_txt,
-                        ft.IconButton(icon=ft.Icons.ADD, on_click=make_plus(fid, qtd_txt)),
+                        ft.IconButton(
+                            icon=ft.Icons.ADD,
+                            on_click=make_plus(fid, qtd_txt, limite_para_esse_movimento),
+                        ),
                     ],
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -3393,10 +3897,14 @@ def main(page: ft.Page):
                     main_content.content = usuarios_view
                     render_usuarios()
                 elif i == 2:
+                    aba_atual["key"] = "solicitacoes"
+                    main_content.content = solicitacoes_pendentes_view
+                    render_solicitacoes_pendentes()
+                elif i == 3:
                     aba_atual["key"] = "coleta"
                     main_content.content = coleta_view
                     render_coleta()
-                elif i == 3:
+                elif i == 4:
                     aba_atual["key"] = "entrega"
                     main_content.content = entrega_view
                     render_dropdown_entrega_abertos()
@@ -3408,7 +3916,7 @@ def main(page: ft.Page):
                 page.update()
             except Exception as ex:
                 print(f"Erro ao abrir aba admin {i}: {ex}")
-                toast("Não foi possível abrir essa aba agora. Se estiver offline, abra com internet uma vez para gerar o cache.", error=True)
+                toast("Não foi possível abrir essa aba agora.", error=True)
 
         def go_supervisor(i: int):
             try:
@@ -3421,10 +3929,14 @@ def main(page: ft.Page):
                     return
 
                 if i == 0:
+                    aba_atual["key"] = "solicitacoes"
+                    main_content.content = solicitacoes_pendentes_view
+                    render_solicitacoes_pendentes()
+                elif i == 1:
                     aba_atual["key"] = "coleta"
                     main_content.content = coleta_view
                     render_coleta()
-                elif i == 1:
+                elif i == 2:
                     aba_atual["key"] = "entrega"
                     main_content.content = entrega_view
                     render_dropdown_entrega_abertos()
@@ -3432,24 +3944,36 @@ def main(page: ft.Page):
                         dropdown_entrega_abertos.value = dropdown_entrega_abertos.options[0].key
                     render_lista_entrega()
                 else:
-                    if not permissao_atual:
-                        toast("Historico indisponivel para supervisores.", error=True)
-                        montar_app_pos_login()
-                        return
                     aba_atual["key"] = "historico"
                     main_content.content = historico_view
                     render_historico()
                 page.update()
             except Exception as ex:
                 print(f"Erro ao abrir aba supervisor {i}: {ex}")
-                toast("Não foi possível abrir essa aba agora. Se estiver offline, abra com internet uma vez para gerar o cache.", error=True)
+                toast("Não foi possível abrir essa aba agora.", error=True)
 
-        if is_admin():
+        def go_jardineiro(i: int):
+            try:
+                if i == 0:
+                    aba_atual["key"] = "solicitacao"
+                    main_content.content = solicitacao_view
+                    render_lista_ferramentas_solicitacao()
+                else:
+                    aba_atual["key"] = "historico_solicitacoes"
+                    main_content.content = historico_solicitacoes_view
+                    render_historico_solicitacoes()
+                page.update()
+            except Exception as ex:
+                print(f"Erro ao abrir aba jardineiro {i}: {ex}")
+                toast("Não foi possível abrir essa aba agora.", error=True)        
+
+        if usuario.get("role") == "ADMIN":
             nav = ft.NavigationBar(
                 selected_index=0,
                 destinations=[
                     Destination(icon=ft.Icons.HANDYMAN, label="Ferramentas"),
                     Destination(icon=ft.Icons.PEOPLE, label="Usuários"),
+                    Destination(icon=ft.Icons.ASSIGNMENT, label="Solicitações"),
                     Destination(icon=ft.Icons.LOGOUT, label="Entrega"),
                     Destination(icon=ft.Icons.LOGIN, label="Coleta"),
                     Destination(icon=ft.Icons.HISTORY, label="Histórico"),
@@ -3458,20 +3982,17 @@ def main(page: ft.Page):
             )
             page.add(nav)
             go_admin(0)
-        else:
+
+        elif usuario.get("role") == "SUPERVISOR":
             destinos_supervisor = [
+                Destination(icon=ft.Icons.ASSIGNMENT, label="Solicitações"),
                 Destination(icon=ft.Icons.LOGOUT, label="Entrega"),
                 Destination(icon=ft.Icons.LOGIN, label="Coleta"),
             ]
-            if supervisor_pode_ver_historico():
-                destinos_supervisor.append(
-                    Destination(icon=ft.Icons.HISTORY, label="HistÃ³rico")
-                )
 
             if supervisor_pode_ver_historico():
-                destinos_supervisor[-1] = Destination(
-                    icon=ft.Icons.HISTORY,
-                    label="Historico",
+                destinos_supervisor.append(
+                    Destination(icon=ft.Icons.HISTORY, label="Histórico")
                 )
 
             nav = ft.NavigationBar(
@@ -3481,6 +4002,18 @@ def main(page: ft.Page):
             )
             page.add(nav)
             go_supervisor(0)
+
+        else:
+            nav = ft.NavigationBar(
+                selected_index=0,
+                destinations=[
+                    Destination(icon=ft.Icons.ASSIGNMENT_ADD, label="Solicitação"),
+                    Destination(icon=ft.Icons.HISTORY, label="Meus pedidos"),
+                ],
+                on_change=lambda e: go_jardineiro(e.control.selected_index),
+            )
+            page.add(nav)
+            go_jardineiro(0)
 
         page.update()
 

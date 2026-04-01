@@ -36,7 +36,14 @@ def require_admin(user: dict):
     if user.get("role") != "ADMIN":
         raise HTTPException(status_code=403, detail="Acesso restrito ao ADMIN.")
 
+def require_admin_or_supervisor(user: dict):
+    if user.get("role") not in ("ADMIN", "SUPERVISOR"):
+        raise HTTPException(status_code=403, detail="Acesso restrito ao ADMIN ou SUPERVISOR.")
 
+def require_jardineiro(user: dict):
+    if user.get("role") != "JARDINEIRO":
+        raise HTTPException(status_code=403, detail="Acesso restrito ao JARDINEIRO.")
+    
 def _config_bool_from_db_value(value: Any, default: bool = False) -> bool:
     if value is None:
         return bool(default)
@@ -154,6 +161,14 @@ class RegularizarIn(BaseModel):
     qtd_entregue: int | None = None
     observacao: str | None = None
 
+class SolicitacaoCriarIn(BaseModel):
+    observacao: str | None = None
+    itens: Dict[int, int]  # ferramenta_id -> qtd_solicitada
+
+
+class SolicitacaoAcaoIn(BaseModel):
+    observacao: str | None = None    
+
 def obter_ferramenta_por_id(fid: int):
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -192,15 +207,12 @@ def calcular_qtd_em_aberto(ferramenta_id: int, ignorar_movimento_id: int | None 
         return int(row.get("em_aberto") or 0)
 
 
-def calcular_qtd_disponivel(ferramenta_id: int, ignorar_movimento_id: int | None = None) -> int:
-    ferr = obter_ferramenta_por_id(ferramenta_id)
-    if not ferr:
-        raise HTTPException(status_code=404, detail="Ferramenta não encontrada.")
-
-    total = int(ferr.get("quantidade_total") or 0)
-    em_aberto = calcular_qtd_em_aberto(ferramenta_id, ignorar_movimento_id=ignorar_movimento_id)
-    disponivel = total - em_aberto
-    return max(0, disponivel)
+def calcular_qtd_disponivel(ferramenta_id: int, ignorar_movimento_id: int | None = None, ignorar_solicitacao_id: int | None = None) -> int:
+    return calcular_qtd_disponivel_total(
+        ferramenta_id,
+        ignorar_movimento_id=ignorar_movimento_id,
+        ignorar_solicitacao_id=ignorar_solicitacao_id,
+    )
 
 
 def criar_alerta_admin(tipo: str, movimento_id: int, jardineiro_nome: str, mensagem: str):
@@ -212,6 +224,100 @@ def criar_alerta_admin(tipo: str, movimento_id: int, jardineiro_nome: str, mensa
         """, (tipo, movimento_id, jardineiro_nome, mensagem))
         conn.commit()
 
+def expirar_solicitacoes_vencidas():
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE solicitacoes
+            SET status='EXPIRADA'
+            WHERE status='SOLICITADA'
+              AND dt_expiracao <= NOW()::text
+            """
+        )
+        conn.commit()
+
+
+def calcular_qtd_reservada_solicitacoes(ferramenta_id: int, ignorar_solicitacao_id: int | None = None) -> int:
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        if ignorar_solicitacao_id is None:
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(si.qtd_solicitada), 0) AS reservado
+                FROM solicitacoes_itens si
+                JOIN solicitacoes s ON s.id = si.solicitacao_id
+                WHERE si.ferramenta_id=%s
+                  AND s.status='SOLICITADA'
+                """,
+                (ferramenta_id,),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(si.qtd_solicitada), 0) AS reservado
+                FROM solicitacoes_itens si
+                JOIN solicitacoes s ON s.id = si.solicitacao_id
+                WHERE si.ferramenta_id=%s
+                  AND s.status='SOLICITADA'
+                  AND s.id<>%s
+                """,
+                (ferramenta_id, ignorar_solicitacao_id),
+            )
+
+        row = cur.fetchone() or {}
+        return int(row.get("reservado") or 0)
+
+
+def calcular_qtd_disponivel_total(ferramenta_id: int, ignorar_movimento_id: int | None = None, ignorar_solicitacao_id: int | None = None) -> int:
+    ferr = obter_ferramenta_por_id(ferramenta_id)
+    if not ferr:
+        raise HTTPException(status_code=404, detail="Ferramenta não encontrada.")
+
+    total = int(ferr.get("quantidade_total") or 0)
+    em_aberto = calcular_qtd_em_aberto(ferramenta_id, ignorar_movimento_id=ignorar_movimento_id)
+    reservado = calcular_qtd_reservada_solicitacoes(ferramenta_id, ignorar_solicitacao_id=ignorar_solicitacao_id)
+
+    disponivel = total - em_aberto - reservado
+    return max(0, disponivel)
+
+
+def jardineiro_tem_pendencia_aberta(jardineiro_nome: str) -> bool:
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur.execute(
+            """
+            SELECT 1
+            FROM movimentos
+            WHERE status='ABERTO'
+              AND jardineiro_nome=%s
+            LIMIT 1
+            """,
+            (jardineiro_nome,),
+        )
+        if cur.fetchone():
+            return True
+
+        cur.execute(
+            """
+            SELECT 1
+            FROM solicitacoes
+            WHERE jardineiro_nome=%s
+              AND status IN ('SOLICITADA', 'APROVADA')
+            LIMIT 1
+            """,
+            (jardineiro_nome,),
+        )
+        if cur.fetchone():
+            return True
+
+    return False
 # =========================
 # AUTH
 # =========================
@@ -366,7 +472,7 @@ def post_usuario(
         raise HTTPException(status_code=400, detail="Username obrigatório.")
     if not senha or len(senha) < 4:
         raise HTTPException(status_code=400, detail="Senha deve ter pelo menos 4 caracteres.")
-    if role not in ("ADMIN", "SUPERVISOR"):
+    if role not in ("ADMIN", "SUPERVISOR", "JARDINEIRO"):
         raise HTTPException(status_code=400, detail="Role inválida.")
 
     with get_conn() as conn:
@@ -477,6 +583,448 @@ def set_config_historico_supervisor(
     )
     return {"ok": True, "habilitado": habilitado}
 
+# =========================
+# SOLICITAÇÕES DE RESERVA
+# =========================
+@app.post("/solicitacoes")
+def criar_solicitacao(
+    data: SolicitacaoCriarIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_jardineiro(user)
+
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id, username, ativo FROM usuarios WHERE id=%s LIMIT 1",
+            (user["id"],),
+        )
+        jard = cur.fetchone()
+
+    if not jard:
+        raise HTTPException(status_code=404, detail="Jardineiro não encontrado.")
+    if int(jard.get("ativo") or 0) != 1:
+        raise HTTPException(status_code=403, detail="Usuário desativado.")
+
+    jardineiro_nome = jard["username"]
+
+    if jardineiro_tem_pendencia_aberta(jardineiro_nome):
+        raise HTTPException(
+            status_code=400,
+            detail="Você já possui solicitação ou movimento em aberto."
+        )
+
+    itens = data.itens or {}
+    if not itens:
+        raise HTTPException(status_code=400, detail="Informe pelo menos 1 ferramenta.")
+
+    itens_normalizados = []
+    for fid, qtd in itens.items():
+        ferramenta_id = int(fid)
+        q = int(qtd or 0)
+        if q <= 0:
+            continue
+
+        disponivel = calcular_qtd_disponivel_total(ferramenta_id)
+        if q > disponivel:
+            ferr = obter_ferramenta_por_id(ferramenta_id)
+            nome = ferr["nome"] if ferr else f"ID {ferramenta_id}"
+            raise HTTPException(
+                status_code=400,
+                detail=f"Quantidade indisponível para '{nome}'. Disponível agora: {disponivel}."
+            )
+
+        itens_normalizados.append((ferramenta_id, q))
+
+    if not itens_normalizados:
+        raise HTTPException(status_code=400, detail="Nenhuma quantidade válida informada.")
+
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO solicitacoes (
+                jardineiro_id, jardineiro_nome, status,
+                dt_solicitacao, dt_expiracao, observacao
+            )
+            VALUES (%s, %s, 'SOLICITADA', NOW(), (NOW() + INTERVAL '24 hours')::text, %s)
+            RETURNING id
+            """,
+            (user["id"], jardineiro_nome, (data.observacao or "").strip() or None),
+        )
+        row = cur.fetchone()
+        solicitacao_id = int(row[0])
+
+        for ferramenta_id, q in itens_normalizados:
+            cur.execute(
+                """
+                INSERT INTO solicitacoes_itens (solicitacao_id, ferramenta_id, qtd_solicitada)
+                VALUES (%s, %s, %s)
+                """,
+                (solicitacao_id, ferramenta_id, q),
+            )
+
+        conn.commit()
+
+    return {"ok": True, "id": solicitacao_id}
+
+
+@app.get("/solicitacoes/minhas")
+def listar_minhas_solicitacoes(
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_jardineiro(user)
+
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT *
+            FROM solicitacoes
+            WHERE jardineiro_id=%s
+            ORDER BY id DESC
+            """,
+            (user["id"],),
+        )
+        return cur.fetchall()
+
+
+@app.get("/solicitacoes/pendentes")
+def listar_solicitacoes_pendentes(
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT *
+            FROM solicitacoes
+            WHERE status='SOLICITADA'
+            ORDER BY id DESC
+            """
+        )
+        return cur.fetchall()
+
+
+@app.get("/solicitacoes/{solicitacao_id}/itens")
+def listar_itens_solicitacao(
+    solicitacao_id: int,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur.execute(
+            "SELECT * FROM solicitacoes WHERE id=%s LIMIT 1",
+            (solicitacao_id,),
+        )
+        sol = cur.fetchone()
+        if not sol:
+            raise HTTPException(status_code=404, detail="Solicitação não encontrada.")
+
+        if user["role"] == "JARDINEIRO" and int(sol["jardineiro_id"]) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="Você não pode ver esta solicitação.")
+
+        cur.execute(
+            """
+            SELECT
+                si.solicitacao_id,
+                si.ferramenta_id,
+                si.qtd_solicitada,
+                f.nome AS ferramenta_nome,
+                f.categoria AS ferramenta_categoria,
+                f.quantidade_total,
+                f.ativo
+            FROM solicitacoes_itens si
+            JOIN ferramentas f ON f.id = si.ferramenta_id
+            WHERE si.solicitacao_id=%s
+            ORDER BY f.nome
+            """,
+            (solicitacao_id,),
+        )
+        return cur.fetchall()
+
+
+@app.post("/solicitacoes/{solicitacao_id}/cancelar")
+def cancelar_solicitacao(
+    solicitacao_id: int,
+    data: SolicitacaoAcaoIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT * FROM solicitacoes WHERE id=%s LIMIT 1", (solicitacao_id,))
+        sol = cur.fetchone()
+
+        if not sol:
+            raise HTTPException(status_code=404, detail="Solicitação não encontrada.")
+        if sol["status"] != "SOLICITADA":
+            raise HTTPException(status_code=400, detail="Essa solicitação não pode mais ser cancelada.")
+
+        if user["role"] == "JARDINEIRO":
+            if int(sol["jardineiro_id"]) != int(user["id"]):
+                raise HTTPException(status_code=403, detail="Você só pode cancelar sua própria solicitação.")
+            cancelado_por_nome = sol["jardineiro_nome"]
+        elif user["role"] in ("ADMIN", "SUPERVISOR"):
+            cancelado_por_nome = user["role"]
+        else:
+            raise HTTPException(status_code=403, detail="Sem permissão para cancelar esta solicitação.")
+
+    with get_conn() as conn:
+        cur2 = conn.cursor()
+        cur2.execute(
+            """
+            UPDATE solicitacoes
+            SET status='CANCELADA',
+                cancelado_por_id=%s,
+                cancelado_por_nome=%s,
+                dt_cancelamento=NOW(),
+                motivo_cancelamento=%s
+            WHERE id=%s
+            """,
+            (
+                user["id"],
+                cancelado_por_nome,
+                (data.observacao or "").strip() or None,
+                solicitacao_id,
+            ),
+        )
+        conn.commit()
+
+    return {"ok": True}
+
+@app.post("/solicitacoes/{solicitacao_id}/itens/{ferramenta_id}/remover")
+def remover_item_solicitacao(
+    solicitacao_id: int,
+    ferramenta_id: int,
+    data: SolicitacaoAcaoIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    expirar_solicitacoes_vencidas()
+
+    observacao = (data.observacao or "").strip()
+    if not observacao:
+        raise HTTPException(status_code=400, detail="Informe a observação para remover o item.")
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur.execute(
+            "SELECT * FROM solicitacoes WHERE id=%s LIMIT 1",
+            (solicitacao_id,),
+        )
+        sol = cur.fetchone()
+
+        if not sol:
+            raise HTTPException(status_code=404, detail="Solicitação não encontrada.")
+
+        if sol["status"] != "SOLICITADA":
+            raise HTTPException(status_code=400, detail="Só é possível remover item de solicitação pendente.")
+
+        cur.execute(
+            """
+            SELECT si.*, f.nome AS ferramenta_nome
+            FROM solicitacoes_itens si
+            JOIN ferramentas f ON f.id = si.ferramenta_id
+            WHERE si.solicitacao_id=%s AND si.ferramenta_id=%s
+            LIMIT 1
+            """,
+            (solicitacao_id, ferramenta_id),
+        )
+        item = cur.fetchone()
+
+        if not item:
+            raise HTTPException(status_code=404, detail="Item não encontrado na solicitação.")
+
+    with get_conn() as conn:
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            DELETE FROM solicitacoes_itens
+            WHERE solicitacao_id=%s AND ferramenta_id=%s
+            """,
+            (solicitacao_id, ferramenta_id),
+        )
+
+        texto_item = f"Item removido: {item['ferramenta_nome']} (qtd {int(item['qtd_solicitada'] or 0)}). {observacao}"
+        cur.execute(
+            """
+            UPDATE solicitacoes
+            SET observacao = CASE
+                WHEN observacao IS NULL OR observacao = '' THEN %s
+                ELSE observacao || ' | ' || %s
+            END
+            WHERE id=%s
+            """,
+            (texto_item, texto_item, solicitacao_id),
+        )
+
+        cur.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM solicitacoes_itens
+            WHERE solicitacao_id=%s
+            """,
+            (solicitacao_id,),
+        )
+        restante = cur.fetchone()[0]
+
+        if int(restante or 0) == 0:
+            cur.execute(
+                """
+                UPDATE solicitacoes
+                SET status='CANCELADA',
+                    cancelado_por_id=%s,
+                    cancelado_por_nome=%s,
+                    dt_cancelamento=NOW(),
+                    motivo_cancelamento=%s
+                WHERE id=%s
+                """,
+                (
+                    user["id"],
+                    user["role"],
+                    "Todos os itens foram removidos na análise da solicitação.",
+                    solicitacao_id,
+                ),
+            )
+
+        conn.commit()
+
+    return {"ok": True}
+
+@app.post("/solicitacoes/{solicitacao_id}/aprovar")
+def aprovar_solicitacao(
+    solicitacao_id: int,
+    data: SolicitacaoAcaoIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    expirar_solicitacoes_vencidas()
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT * FROM solicitacoes WHERE id=%s LIMIT 1", (solicitacao_id,))
+        sol = cur.fetchone()
+
+        if not sol:
+            raise HTTPException(status_code=404, detail="Solicitação não encontrada.")
+        if sol["status"] != "SOLICITADA":
+            raise HTTPException(status_code=400, detail="Essa solicitação não está mais pendente.")
+
+        cur.execute(
+            """
+            SELECT 1
+            FROM movimentos
+            WHERE status='ABERTO' AND jardineiro_nome=%s
+            LIMIT 1
+            """,
+            (sol["jardineiro_nome"],),
+        )
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail="Esse jardineiro já possui movimento aberto.")
+
+        cur.execute(
+            """
+            SELECT ferramenta_id, qtd_solicitada
+            FROM solicitacoes_itens
+            WHERE solicitacao_id=%s
+            """,
+            (solicitacao_id,),
+        )
+        itens = cur.fetchall() or []
+
+    if not itens:
+        raise HTTPException(status_code=400, detail="Solicitação sem itens.")
+
+    for it in itens:
+        fid = int(it["ferramenta_id"])
+        qtd = int(it["qtd_solicitada"] or 0)
+        disponivel = calcular_qtd_disponivel_total(fid, ignorar_solicitacao_id=solicitacao_id)
+        if qtd > disponivel:
+            ferr = obter_ferramenta_por_id(fid)
+            nome = ferr["nome"] if ferr else f"ID {fid}"
+            raise HTTPException(
+                status_code=400,
+                detail=f"Não há estoque suficiente para aprovar '{nome}'. Disponível agora: {disponivel}."
+            )
+
+    with get_conn() as conn:
+        cur2 = conn.cursor()
+
+        cur2.execute(
+            """
+            INSERT INTO movimentos (jardineiro_nome, dt_coleta, status, supervisor_id, supervisor_nome, observacao, solicitacao_id)
+            VALUES (%s, NOW(), 'ABERTO', %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                sol["jardineiro_nome"],
+                user["id"],
+                user["role"],
+                (data.observacao or "").strip() or None,
+                solicitacao_id,
+            ),
+        )
+        row = cur2.fetchone()
+        movimento_id = int(row[0])
+
+        for it in itens:
+            cur2.execute(
+                """
+                INSERT INTO movimentos_itens (movimento_id, ferramenta_id, qtd_coletada, qtd_entregue, status_item)
+                VALUES (%s, %s, %s, 0, 'PENDENTE')
+                """,
+                (movimento_id, int(it["ferramenta_id"]), int(it["qtd_solicitada"] or 0)),
+            )
+
+        cur2.execute(
+            """
+            UPDATE solicitacoes
+            SET status='CONVERTIDA',
+                aprovado_por_id=%s,
+                aprovado_por_nome=%s,
+                dt_aprovacao=NOW(),
+                movimento_id=%s
+            WHERE id=%s
+            """,
+            (user["id"], user["role"], movimento_id, solicitacao_id),
+        )
+
+        conn.commit()
+
+    return {"ok": True, "movimento_id": movimento_id}
 
 # =========================
 # MOVIMENTOS (Coleta/Entrega)
@@ -495,7 +1043,7 @@ def criar_movimento(data: MovimentoIn):
             (jard,),
         )
         if cur.fetchone():
-            raise HTTPException(status_code=400, detail="Já existe uma coleta ABERTA para esse jardineiro.")
+            raise HTTPException(status_code=400, detail="Já existe um movimento ABERTO para esse jardineiro.")
 
         cur2 = conn.cursor()
         cur2.execute(
