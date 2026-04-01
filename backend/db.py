@@ -95,6 +95,17 @@ def init_db():
             criado_em TEXT
         );
         """)
+                # garante que a constraint de role aceite JARDINEIRO
+        try:
+            cur.execute("ALTER TABLE usuarios DROP CONSTRAINT IF EXISTS usuarios_role_check;")
+            cur.execute("""
+                ALTER TABLE usuarios
+                ADD CONSTRAINT usuarios_role_check
+                CHECK (role IN ('ADMIN','SUPERVISOR','JARDINEIRO'));
+            """)
+        except Exception:
+            conn.rollback()
+            raise
 
         # configuracoes globais do app
         cur.execute("""
