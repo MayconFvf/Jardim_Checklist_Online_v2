@@ -78,7 +78,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
             senha_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('ADMIN','SUPERVISOR')),
+            role TEXT NOT NULL CHECK(role IN ('ADMIN','SUPERVISOR','JARDINEIRO')),
             ativo INTEGER NOT NULL DEFAULT 1,
             criado_em TEXT
         );
