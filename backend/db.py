@@ -123,6 +123,7 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'SOLICITADA' CHECK (status IN ('SOLICITADA','APROVADA','CANCELADA','EXPIRADA','CONVERTIDA')),
             dt_solicitacao TEXT NOT NULL,
             dt_expiracao TEXT NOT NULL,
+            local_obra TEXT,
             aprovado_por_id INTEGER,
             aprovado_por_nome TEXT,
             dt_aprovacao TEXT,
@@ -193,6 +194,7 @@ def init_db():
         ensure_column(cur, "ferramentas", "quantidade_total", "INTEGER NOT NULL DEFAULT 1")
         ensure_column(cur, "movimentos", "justificativa_falta", "TEXT")
         ensure_column(cur, "movimentos", "solicitacao_id", "INTEGER")
+        ensure_column(cur, "solicitacoes", "local_obra", "TEXT")
         ensure_column(cur, "solicitacoes", "observacao", "TEXT")
         ensure_column(cur, "solicitacoes", "movimento_id", "INTEGER")
         

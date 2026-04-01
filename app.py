@@ -31,6 +31,7 @@ from repo import (
         # Solicitações
     criar_solicitacao,
     listar_solicitacoes,
+    listar_historico_solicitacoes,
     aprovar_solicitacao,
     cancelar_solicitacao,
     listar_itens_solicitacao,
@@ -821,6 +822,7 @@ def main(page: ft.Page):
             cache_set("login_username", "")
 
     def mostrar_login():
+        repo.set_auth_context(None)
         carregar_preferencia_login()
         page.appbar = None
         page.controls.clear()
@@ -828,6 +830,7 @@ def main(page: ft.Page):
         page.update()
 
     def logout(e=None):
+        repo.set_auth_context(None)
         usuario["id"] = None
         usuario["username"] = None
         usuario["role"] = None
@@ -1362,14 +1365,110 @@ def main(page: ft.Page):
     historico_solicitacoes_list = ft.Column(spacing=8)
 
     solicitacoes_pendentes_list = ft.Column(spacing=8)
+    solicitacao_fluxo_state = {"ativo": False}
+    btn_iniciar_solicitacao = ft.ElevatedButton(
+        "Iniciar solicitacao",
+        icon=ft.Icons.PLAY_ARROW,
+    )
+    btn_cancelar_solicitacao = ft.TextButton("Fechar", icon=ft.Icons.CLOSE)
+    solicitacao_feedback_titulo = ft.Text("", weight="bold", size=16)
+    solicitacao_feedback_subtitulo = ft.Text("", size=12, color=ft.Colors.GREY_700)
+    solicitacao_feedback_box = ft.Container(
+        visible=False,
+        padding=14,
+        border=ft.Border.all(1, ft.Colors.GREEN_300),
+        border_radius=14,
+        bgcolor="#17361f",
+        content=ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN_300),
+                        solicitacao_feedback_titulo,
+                    ],
+                    spacing=10,
+                ),
+                solicitacao_feedback_subtitulo,
+            ],
+            spacing=6,
+        ),
+    )
+    solicitacao_editor = ft.Column(visible=False, spacing=12)
+    solicitacao_obs_obra.label = "Local / obra de destino"
+    solicitacao_obs_obra.hint_text = "Ex: Condominio Alpha - poda externa"
 
     def limpar_solicitacao_form():
         solicitacao_obs_obra.value = ""
         solicitacao_busca.value = ""
         solicitacao_qtd_map.clear()
 
+    def atualizar_visibilidade_fluxo_solicitacao():
+        ativo = bool(solicitacao_fluxo_state["ativo"])
+        btn_iniciar_solicitacao.visible = not ativo
+        solicitacao_editor.visible = ativo
+
+    def iniciar_fluxo_solicitacao(e=None):
+        solicitacao_fluxo_state["ativo"] = True
+        solicitacao_feedback_box.visible = False
+        atualizar_visibilidade_fluxo_solicitacao()
+        render_lista_ferramentas_solicitacao()
+        page.update()
+
+    def encerrar_fluxo_solicitacao(
+        feedback_titulo: str | None = None,
+        feedback_subtitulo: str | None = None,
+    ):
+        solicitacao_fluxo_state["ativo"] = False
+        limpar_solicitacao_form()
+        solicitacao_ferramentas_list.controls.clear()
+        if feedback_titulo:
+            solicitacao_feedback_titulo.value = feedback_titulo
+            solicitacao_feedback_subtitulo.value = feedback_subtitulo or ""
+            solicitacao_feedback_box.visible = True
+        else:
+            solicitacao_feedback_box.visible = False
+        atualizar_visibilidade_fluxo_solicitacao()
+        page.update()
+
+    def obter_local_obra_solicitacao(sol: dict) -> str:
+        local_obra = (sol.get("local_obra") or "").strip()
+        if local_obra:
+            return local_obra
+
+        observacao = (sol.get("observacao") or "").strip()
+        if not observacao:
+            return ""
+
+        marcadores_analise = (
+            "Item removido:",
+            "Analise:",
+            "Aprovacao:",
+            "Cancelamento:",
+        )
+        if any(marcador in observacao for marcador in marcadores_analise):
+            return ""
+
+        return observacao
+
+    def obter_observacao_analise_solicitacao(sol: dict) -> str:
+        observacao = (sol.get("observacao") or "").strip()
+        if not observacao:
+            return ""
+
+        if (sol.get("local_obra") or "").strip():
+            return observacao
+
+        if "Item removido:" in observacao:
+            return observacao
+
+        return ""
+
     def render_lista_ferramentas_solicitacao():
         solicitacao_ferramentas_list.controls.clear()
+
+        if not solicitacao_fluxo_state["ativo"]:
+            page.update()
+            return
 
         try:
             ferramentas = listar_ferramentas_cached(ativas_only=True)
@@ -1452,30 +1551,147 @@ def main(page: ft.Page):
                 for fid, qtd in solicitacao_qtd_map.items()
                 if int(qtd or 0) > 0
             }
-
             if not itens:
                 toast("Selecione ao menos 1 ferramenta.", error=True)
                 return
 
-            obs = (solicitacao_obs_obra.value or "").strip()
+            local_obra = (solicitacao_obs_obra.value or "").strip()
+            if not local_obra:
+                toast("Informe o local / obra de destino.", error=True)
+                return
 
-            # se seu repo.py ficou com assinatura criar_solicitacao(observacao, itens)
-            # use esta linha:
-            solicitacao_id = criar_solicitacao(obs, itens, usuario)
-
-            # se no seu repo.py você deixou jardineiro_nome na assinatura,
-            # troque a linha acima por:
-            # solicitacao_id = criar_solicitacao(usuario["username"], itens)
+            solicitacao_id = criar_solicitacao(local_obra, itens, usuario)
 
             toast(f"Solicitação enviada com sucesso! #{solicitacao_id}")
-            limpar_solicitacao_form()
-            render_lista_ferramentas_solicitacao()
+            encerrar_fluxo_solicitacao(
+                feedback_titulo=f"Solicitação #{solicitacao_id} enviada com sucesso",
+                feedback_subtitulo=f"Destino informado: {local_obra}",
+            )
             render_historico_solicitacoes()
             page.update()
 
         except Exception as ex:
-            toast(str(ex), error=True)
+            toast(f"Erro ao enviar solicitação: {ex}", error=True)
+
+    def abrir_dialogo_aprovar_solicitacao(sol: dict):
+        local_obra = obter_local_obra_solicitacao(sol)
+        campo_obs_analise = ft.TextField(
+            label="Observacao da analise (opcional)",
+            hint_text="Ex: Liberado para retirada sem ajuste adicional",
+            multiline=True,
+            min_lines=2,
+            max_lines=4,
+        )
+
+        dlg = None
+
+        def fechar_dlg(e=None):
+            dlg.open = False
+            page.update()
+
+        def confirmar(e):
+            try:
+                movimento_id = aprovar_solicitacao(
+                    int(sol["id"]),
+                    usuario,
+                    (campo_obs_analise.value or "").strip(),
+                )
+                fechar_dlg()
+                toast(f"Solicitacao aprovada! Movimento #{movimento_id} criado.")
+                render_solicitacoes_pendentes()
+                render_dropdown_abertos()
+            except Exception as ex:
+                toast(str(ex), error=True)
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(f"Aprovar solicitacao #{sol.get('id')}"),
+            content=ft.Container(
+                width=480,
+                content=ft.Column(
+                    [
+                        ft.Text(f"Jardineiro: {sol.get('jardineiro_nome') or '-'}"),
+                        ft.Text(f"Local / obra: {local_obra or '-'}"),
+                        campo_obs_analise,
+                    ],
+                    spacing=10,
+                    tight=True,
+                ),
+            ),
+            actions=[
+                ft.TextButton("Fechar", on_click=fechar_dlg),
+                ft.Button("Aprovar", icon=ft.Icons.CHECK, on_click=confirmar),
+            ],
+        )
+
+        page.overlay.append(dlg)
+        dlg.open = True
+        page.update()
+
+    def abrir_dialogo_cancelar_solicitacao(sol: dict):
+        local_obra = obter_local_obra_solicitacao(sol)
+        campo_motivo_cancelamento = ft.TextField(
+            label="Motivo do cancelamento",
+            hint_text="Explique para os outros usuarios por que a solicitacao foi cancelada",
+            multiline=True,
+            min_lines=2,
+            max_lines=4,
+        )
+
+        dlg = None
+
+        def fechar_dlg(e=None):
+            dlg.open = False
+            page.update()
+
+        def confirmar(e):
+            motivo_cancelamento = (campo_motivo_cancelamento.value or "").strip()
+            if not motivo_cancelamento:
+                toast("Informe o motivo do cancelamento.", error=True)
+                return
+
+            try:
+                cancelar_solicitacao(int(sol["id"]), usuario, motivo_cancelamento)
+                fechar_dlg()
+                toast("Solicitacao cancelada.")
+                render_solicitacoes_pendentes()
+            except Exception as ex:
+                toast(str(ex), error=True)
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(f"Cancelar solicitacao #{sol.get('id')}"),
+            content=ft.Container(
+                width=480,
+                content=ft.Column(
+                    [
+                        ft.Text(f"Jardineiro: {sol.get('jardineiro_nome') or '-'}"),
+                        ft.Text(f"Local / obra: {local_obra or '-'}"),
+                        ft.Text(
+                            "O motivo informado ficara visivel no historico da solicitacao.",
+                            size=12,
+                            color=ft.Colors.GREY_700,
+                        ),
+                        campo_motivo_cancelamento,
+                    ],
+                    spacing=10,
+                    tight=True,
+                ),
+            ),
+            actions=[
+                ft.TextButton("Fechar", on_click=fechar_dlg),
+                ft.Button("Cancelar solicitacao", icon=ft.Icons.CLOSE, on_click=confirmar),
+            ],
+        )
+
+        page.overlay.append(dlg)
+        dlg.open = True
+        page.update()
+
     def abrir_detalhe_solicitacao(sol: dict, modo_admin: bool = False):
+        local_obra = obter_local_obra_solicitacao(sol)
+        observacao_analise = obter_observacao_analise_solicitacao(sol)
+        motivo_cancelamento = (sol.get("motivo_cancelamento") or "").strip()
         detalhes_list = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO)
 
         def fechar_dlg(e=None):
@@ -1559,6 +1775,46 @@ def main(page: ft.Page):
             max_lines=3,
             visible=modo_admin and sol.get("status") == "SOLICITADA",
         )
+        campo_obs_remocao.label = "Observacao da analise para remover item"
+        resumo_solicitacao_controls = [
+            ft.Text(f"Status: {sol.get('status') or '-'}"),
+            ft.Text(f"Jardineiro: {sol.get('jardineiro_nome') or '-'}"),
+        ]
+        if local_obra:
+            resumo_solicitacao_controls.append(ft.Text(f"Local / obra: {local_obra}"))
+        if observacao_analise:
+            resumo_solicitacao_controls.append(
+                ft.Text(f"Observacao da analise: {observacao_analise}")
+            )
+        if motivo_cancelamento:
+            resumo_solicitacao_controls.append(
+                ft.Text(f"Motivo do cancelamento: {motivo_cancelamento}")
+            )
+        resumo_solicitacao_controls.append(
+            ft.Text(f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}")
+        )
+        resumo_solicitacao_controls.append(
+            ft.Text(f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}")
+        )
+        if sol.get("aprovado_por_nome"):
+            resumo_solicitacao_controls.append(
+                ft.Text(f"Aprovado por: {sol.get('aprovado_por_nome')}")
+            )
+        if sol.get("dt_aprovacao"):
+            resumo_solicitacao_controls.append(
+                ft.Text(f"Aprovado em: {formatar_data_br(sol.get('dt_aprovacao'))}")
+            )
+        if sol.get("cancelado_por_nome"):
+            resumo_solicitacao_controls.append(
+                ft.Text(f"Cancelado por: {sol.get('cancelado_por_nome')}")
+            )
+        if sol.get("dt_cancelamento"):
+            resumo_solicitacao_controls.append(
+                ft.Text(f"Cancelado em: {formatar_data_br(sol.get('dt_cancelamento'))}")
+            )
+        if campo_obs_remocao.visible:
+            resumo_solicitacao_controls.append(campo_obs_remocao)
+        resumo_solicitacao_controls.extend([ft.Divider(), detalhes_list])
 
         dlg = ft.AlertDialog(
             modal=True,
@@ -1567,18 +1823,7 @@ def main(page: ft.Page):
                 width=580,
                 height=560,
                 content=ft.Column(
-                    [
-                        ft.Text(f"Status: {sol.get('status') or '-'}"),
-                        ft.Text(f"Jardineiro: {sol.get('jardineiro_nome') or '-'}"),
-                        ft.Text(f"Obra: {sol.get('observacao') or '-'}"),
-                        ft.Text(f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}"),
-                        ft.Text(f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}"),
-                        ft.Text(f"Aprovado por: {sol.get('aprovado_por_nome') or '-'}"),
-                        ft.Text(f"Aprovado em: {formatar_data_br(sol.get('dt_aprovacao'))}"),
-                        campo_obs_remocao,
-                        ft.Divider(),
-                        detalhes_list,
-                    ],
+                    resumo_solicitacao_controls,
                     spacing=8,
                     scroll=ft.ScrollMode.AUTO,
                 ),
@@ -1616,6 +1861,9 @@ def main(page: ft.Page):
 
         for sol in solicitacoes:
             status = sol.get("status") or "-"
+            local_obra = obter_local_obra_solicitacao(sol)
+            observacao_analise = obter_observacao_analise_solicitacao(sol)
+            motivo_cancelamento = (sol.get("motivo_cancelamento") or "").strip()
             badge_bg = ft.Colors.BLUE_600
             if status == "CONVERTIDA":
                 badge_bg = ft.Colors.GREEN_600
@@ -1634,19 +1882,54 @@ def main(page: ft.Page):
                     abrir_detalhe_solicitacao(sol_local, modo_admin=False)
                 return _open
 
+            historico_subtitle_controls = [
+                ft.Text(
+                    f"Local / obra: {local_obra or '-'}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                ),
+                ft.Text(
+                    f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                ),
+                ft.Text(
+                    f"Aprovado por: {sol.get('aprovado_por_nome') or '-'}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                ),
+                ft.Text(
+                    f"Aprovado em: {formatar_data_br(sol.get('dt_aprovacao'))}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                ),
+            ]
+            if observacao_analise:
+                historico_subtitle_controls.append(
+                    ft.Text(
+                        f"Observacao da analise: {observacao_analise}",
+                        size=12,
+                        color=ft.Colors.GREY_600,
+                    )
+                )
+            if motivo_cancelamento:
+                historico_subtitle_controls.append(
+                    ft.Text(
+                        f"Motivo do cancelamento: {motivo_cancelamento}",
+                        size=12,
+                        color=ft.Colors.RED_400,
+                    )
+                )
+
             historico_solicitacoes_list.controls.append(
                 ft.Container(
                     padding=4,
                     content=ft.ListTile(
-                        title=ft.Text(f"#{sol.get('id')} - {sol.get('observacao') or 'Sem observação'}", weight="bold"),
-                        subtitle=ft.Column(
-                            [
-                                ft.Text(f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}", size=12, color=ft.Colors.GREY_600),
-                                ft.Text(f"Aprovado por: {sol.get('aprovado_por_nome') or '-'}", size=12, color=ft.Colors.GREY_600),
-                                ft.Text(f"Aprovado em: {formatar_data_br(sol.get('dt_aprovacao'))}", size=12, color=ft.Colors.GREY_600),
-                            ],
-                            spacing=0,
+                        title=ft.Text(
+                            f"#{sol.get('id')} - {local_obra or 'Solicitacao sem local informado'}",
+                            weight="bold",
                         ),
+                        subtitle=ft.Column(historico_subtitle_controls, spacing=0),
                         trailing=badge,
                         on_click=make_open(sol),
                     ),
@@ -1655,18 +1938,32 @@ def main(page: ft.Page):
 
         page.update()
 
+    btn_iniciar_solicitacao.on_click = iniciar_fluxo_solicitacao
+    btn_cancelar_solicitacao.on_click = lambda e: encerrar_fluxo_solicitacao()
+    solicitacao_editor.controls = [
+        solicitacao_obs_obra,
+        solicitacao_busca,
+        ft.Text("Ferramentas para solicitar", weight="bold"),
+        solicitacao_ferramentas_list,
+        ft.Row(
+            [btn_cancelar_solicitacao, btn_enviar_solicitacao],
+            alignment=ft.MainAxisAlignment.END,
+        ),
+    ]
+    atualizar_visibilidade_fluxo_solicitacao()
+
     solicitacao_view = criar_aba_rolavel(
         [
             ft.Text("Solicitação", size=22, weight="bold"),
-            ft.Text("Selecione as ferramentas e informe a obra antes de enviar.", size=12, color=ft.Colors.GREY_700),
+            ft.Text(
+                "Inicie a solicitação, escolha as ferramentas e conclua. Depois disso a tela fecha sozinha para confirmar que o pedido foi enviado.",
+                size=12,
+                color=ft.Colors.GREY_700,
+            ),
             ft.Divider(),
-            solicitacao_obs_obra,
-            solicitacao_busca,
-            ft.Divider(),
-            ft.Text("Ferramentas para solicitar", weight="bold"),
-            solicitacao_ferramentas_list,
-            ft.Divider(),
-            btn_enviar_solicitacao,
+            btn_iniciar_solicitacao,
+            solicitacao_feedback_box,
+            solicitacao_editor,
         ],
     )
 
@@ -1701,52 +1998,58 @@ def main(page: ft.Page):
             return
 
         for sol in solicitacoes:
-            def make_aprovar(sol_id):
+            local_obra = obter_local_obra_solicitacao(sol)
+            observacao_analise = obter_observacao_analise_solicitacao(sol)
+            def make_aprovar(sol_local):
                 def _aprovar(e):
                     try:
-                        movimento_id = aprovar_solicitacao(int(sol_id), usuario)
-                        toast(f"Solicitação aprovada! Movimento #{movimento_id} criado.")
-                        render_solicitacoes_pendentes()
-                        render_dropdown_abertos()
+                        abrir_dialogo_aprovar_solicitacao(sol_local)
                     except Exception as ex:
                         toast(str(ex), error=True)
                 return _aprovar
 
-            def make_cancelar(sol_id):
+            def make_cancelar(sol_local):
                 def _cancelar(e):
                     try:
-                        cancelar_solicitacao(int(sol_id), usuario)
-                        toast("Solicitação cancelada.")
-                        render_solicitacoes_pendentes()
+                        abrir_dialogo_cancelar_solicitacao(sol_local)
                     except Exception as ex:
                         toast(str(ex), error=True)
                 return _cancelar
+
+            card_controls = [
+                ft.Text(f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}", weight="bold"),
+                ft.Text(f"Local / obra: {local_obra or '-'}", size=12, color=ft.Colors.GREY_600),
+                ft.Text(f"Solicitada em: {formatar_data_br(sol.get('dt_solicitacao'))}", size=12, color=ft.Colors.GREY_600),
+                ft.Text(f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}", size=12, color=ft.Colors.GREY_600),
+            ]
+            if observacao_analise:
+                card_controls.append(
+                    ft.Text(
+                        f"Observação da análise: {observacao_analise}",
+                        size=12,
+                        color=ft.Colors.GREY_600,
+                    )
+                )
+            card_controls.append(
+                ft.Row(
+                    [
+                        ft.Button(
+                            "Detalhes",
+                            icon=ft.Icons.VISIBILITY,
+                            on_click=lambda e, sol_local=sol: abrir_detalhe_solicitacao(sol_local, modo_admin=True),
+                        ),
+                        ft.Button("Aprovar", icon=ft.Icons.CHECK, on_click=make_aprovar(sol)),
+                        ft.Button("Cancelar", icon=ft.Icons.CLOSE, on_click=make_cancelar(sol)),
+                    ]
+                )
+            )
 
             solicitacoes_pendentes_list.controls.append(
                 ft.Container(
                     padding=12,
                     border=ft.Border.all(1, ft.Colors.GREY_200),
                     border_radius=12,
-                    content=ft.Column(
-                        [
-                            ft.Text(f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}", weight="bold"),
-                            ft.Text(f"Obra: {sol.get('observacao') or '-'}", size=12, color=ft.Colors.GREY_600),
-                            ft.Text(f"Solicitada em: {formatar_data_br(sol.get('dt_solicitacao'))}", size=12, color=ft.Colors.GREY_600),
-                            ft.Text(f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}", size=12, color=ft.Colors.GREY_600),
-                            ft.Row(
-                                [
-                                    ft.Button(
-                                        "Detalhes",
-                                        icon=ft.Icons.VISIBILITY,
-                                        on_click=lambda e, sol_local=sol: abrir_detalhe_solicitacao(sol_local, modo_admin=True),
-                                    ),
-                                    ft.Button("Aprovar", icon=ft.Icons.CHECK, on_click=make_aprovar(sol.get("id"))),
-                                    ft.Button("Cancelar", icon=ft.Icons.CLOSE, on_click=make_cancelar(sol.get("id"))),
-                                ]
-                            ),
-                        ],
-                        spacing=8,
-                    ),
+                    content=ft.Column(card_controls, spacing=8),
                 )
             )
 
@@ -2824,6 +3127,16 @@ def main(page: ft.Page):
         size=12,
         color=ft.Colors.GREY_700,
     )
+    historico_tipo_admin = ft.Dropdown(
+        label="Exibir",
+        value="movimentos",
+        width=280,
+        visible=False,
+        options=[
+            ft.dropdown.Option("movimentos", "Checklists concluídos"),
+            ft.dropdown.Option("solicitacoes", "Histórico de solicitações"),
+        ],
+    )
 
     historico_supervisor_switch = ft.Switch(
         label="Liberar historico para supervisores",
@@ -2873,6 +3186,7 @@ def main(page: ft.Page):
         keyboard_type=ft.KeyboardType.NUMBER,
         width=220,
     )
+    historico_filtros_movimentos = ft.Column(spacing=12)
     historico_list = ft.Column(spacing=8)
 
     det_title = ft.Text("", size=18, weight="bold")
@@ -3341,6 +3655,7 @@ def main(page: ft.Page):
 
     def atualizar_controle_historico_supervisor():
         visivel = is_admin()
+        historico_tipo_admin.visible = visivel
         historico_supervisor_switch.visible = visivel
         historico_supervisor_switch.disabled = not visivel
         historico_supervisor_switch.value = supervisor_pode_ver_historico()
@@ -3390,6 +3705,12 @@ def main(page: ft.Page):
         "movimentos_servidor": [],
         "usando_cache": False,
         "carregado": False,
+    }
+    historico_solicitacoes_state = {
+        "solicitacoes_servidor": [],
+        "usando_cache": False,
+        "carregado": False,
+        "erro": "",
     }
 
     def normalizar_filtro_texto(valor: str | None) -> str:
@@ -3475,6 +3796,137 @@ def main(page: ft.Page):
 
         return filtrados
 
+    def modo_historico_admin_solicitacoes() -> bool:
+        return is_admin() and (historico_tipo_admin.value or "movimentos") == "solicitacoes"
+
+    def formatar_erro_historico_solicitacoes(ex: Exception) -> str:
+        detalhe = str(ex or "").strip()
+        detalhe_lower = detalhe.lower()
+
+        if "404" in detalhe_lower or "not found" in detalhe_lower:
+            return (
+                "O backend publicado ainda nao possui o historico de solicitacoes. "
+                "Atualize ou reinicie o backend e toque em Atualizar."
+            )
+        if "403" in detalhe_lower:
+            return "Seu usuario nao tem permissao para ver o historico de solicitacoes."
+        if any(
+            termo in detalhe_lower
+            for termo in ("timeout", "connection", "offline", "temporarily unavailable", "max retries")
+        ):
+            return "Sem internet para carregar o historico de solicitacoes agora."
+        if detalhe:
+            return f"Nao foi possivel carregar o historico de solicitacoes: {detalhe}"
+        return "Nao foi possivel carregar o historico de solicitacoes agora."
+
+    def render_historico_solicitacoes_admin(recarregar: bool = True):
+        if recarregar or not historico_solicitacoes_state["carregado"]:
+            try:
+                historico_solicitacoes_state["solicitacoes_servidor"] = listar_historico_solicitacoes(
+                    user=usuario,
+                )
+                historico_solicitacoes_state["usando_cache"] = False
+                historico_solicitacoes_state["erro"] = ""
+            except Exception as ex:
+                historico_solicitacoes_state["solicitacoes_servidor"] = []
+                historico_solicitacoes_state["usando_cache"] = True
+                historico_solicitacoes_state["erro"] = formatar_erro_historico_solicitacoes(ex)
+            historico_solicitacoes_state["carregado"] = True
+
+        solicitacoes = list(historico_solicitacoes_state["solicitacoes_servidor"] or [])
+        if not solicitacoes:
+            mensagem = "Nenhum histórico de solicitação encontrado."
+            if historico_solicitacoes_state["erro"]:
+                mensagem = historico_solicitacoes_state["erro"]
+            historico_list.controls.append(
+                ft.Container(padding=12, content=ft.Text(mensagem, color=ft.Colors.GREY_700))
+            )
+            page.update()
+            return
+
+        for sol in solicitacoes:
+            status = (sol.get("status") or "-").upper()
+            local_obra = obter_local_obra_solicitacao(sol)
+            observacao_analise = obter_observacao_analise_solicitacao(sol)
+            motivo_cancelamento = (sol.get("motivo_cancelamento") or "").strip()
+
+            if status == "CONVERTIDA":
+                badge_bg = ft.Colors.GREEN_600
+            elif status == "EXPIRADA":
+                badge_bg = ft.Colors.AMBER_700
+            else:
+                badge_bg = ft.Colors.RED_600
+
+            badge = ft.Container(
+                padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                bgcolor=badge_bg,
+                border_radius=999,
+                content=ft.Text(status, color=ft.Colors.WHITE, size=11, weight="bold"),
+            )
+
+            resumo_controls = [
+                ft.Text(f"Local / obra: {local_obra or '-'}", size=12, color=ft.Colors.GREY_600),
+                ft.Text(
+                    f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                ),
+            ]
+            if sol.get("aprovado_por_nome"):
+                resumo_controls.append(
+                    ft.Text(
+                        f"Aprovado por: {sol.get('aprovado_por_nome')}",
+                        size=12,
+                        color=ft.Colors.GREY_600,
+                    )
+                )
+            if sol.get("cancelado_por_nome"):
+                resumo_controls.append(
+                    ft.Text(
+                        f"Cancelado por: {sol.get('cancelado_por_nome')}",
+                        size=12,
+                        color=ft.Colors.GREY_600,
+                    )
+                )
+            if observacao_analise:
+                resumo_controls.append(
+                    ft.Text(
+                        f"Observação da análise: {observacao_analise}",
+                        size=12,
+                        color=ft.Colors.GREY_600,
+                    )
+                )
+            if motivo_cancelamento:
+                resumo_controls.append(
+                    ft.Text(
+                        f"Motivo do cancelamento: {motivo_cancelamento}",
+                        size=12,
+                        color=ft.Colors.RED_400,
+                    )
+                )
+
+            def make_open(sol_local):
+                def _open(e):
+                    abrir_detalhe_solicitacao(sol_local, modo_admin=False)
+                return _open
+
+            historico_list.controls.append(
+                ft.Container(
+                    padding=4,
+                    content=ft.ListTile(
+                        title=ft.Text(
+                            f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}",
+                            weight="bold",
+                        ),
+                        subtitle=ft.Column(resumo_controls, spacing=0),
+                        trailing=badge,
+                        on_click=make_open(sol),
+                    ),
+                )
+            )
+
+        page.update()
+
     def filtros_historico_ativos() -> bool:
         return bool(
             filtro_pendentes.value
@@ -3493,6 +3945,7 @@ def main(page: ft.Page):
         historico_list.controls.clear()
         carregar_config_historico_supervisor()
         atualizar_controle_historico_supervisor()
+        historico_filtros_movimentos.visible = not modo_historico_admin_solicitacoes()
 
         if not is_admin():
             if not supervisor_pode_ver_historico():
@@ -3507,6 +3960,17 @@ def main(page: ft.Page):
                 )
                 page.update()
                 return
+
+        if modo_historico_admin_solicitacoes():
+            historico_info.value = (
+                "Aqui aparecem as solicitações já analisadas. Pendentes continuam na aba de solicitações."
+            )
+            render_historico_solicitacoes_admin(recarregar=recarregar)
+            return
+
+        historico_info.value = (
+            "Aqui aparecem os checklists já finalizados (OK ou PENDENTE). Toque em um item para ver detalhes."
+        )
 
         if recarregar or not historico_state["carregado"]:
             try:
@@ -3594,23 +4058,32 @@ def main(page: ft.Page):
     filtro_nome_historico.on_change = lambda e: render_historico(recarregar=False)
     filtro_tipo_data_historico.on_change = lambda e: render_historico(recarregar=False)
     filtro_data_historico.on_change = on_change_filtro_data_historico
+    historico_tipo_admin.on_change = lambda e: render_historico(recarregar=False)
     btn_atualizar_hist = ft.Button("Atualizar", icon=ft.Icons.REFRESH, on_click=lambda e: render_historico())
     btn_limpar_hist = ft.TextButton(
         "Limpar filtros",
         icon=ft.Icons.CLEAR_ALL,
         on_click=limpar_filtros_historico,
     )
+    historico_filtros_movimentos.controls = [
+        ft.Row([filtro_nome_historico]),
+        ft.Row([filtro_tipo_data_historico, filtro_data_historico], spacing=12),
+        ft.Row(
+            [filtro_pendentes, btn_limpar_hist],
+            spacing=12,
+        ),
+    ]
 
     historico_view = criar_aba_rolavel(
         [
             historico_header,
             ft.Divider(),
-            ft.Row([filtro_nome_historico]),
-            ft.Row([filtro_tipo_data_historico, filtro_data_historico], spacing=12),
             ft.Row(
-                [filtro_pendentes, btn_atualizar_hist, btn_limpar_hist],
+                [historico_tipo_admin, btn_atualizar_hist],
                 spacing=12,
+                visible=True,
             ),
+            historico_filtros_movimentos,
             ft.Divider(),
             historico_list,
         ],
@@ -3778,6 +4251,64 @@ def main(page: ft.Page):
             "6) Se nao houver internet nem cache salvo, parte do historico pode nao aparecer.",
         ],
     }
+    help_map["solicitacao"] = [
+        "Solicitacao",
+        "",
+        "1) Toque em 'Iniciar solicitacao'.",
+        "2) Informe o local / obra de destino.",
+        "3) Escolha as ferramentas e ajuste as quantidades.",
+        "4) Toque em 'Enviar solicitacao'.",
+        "5) Depois do envio, a tela fecha sozinha e mostra uma confirmacao.",
+        "6) Se quiser desistir antes de enviar, toque em 'Fechar'.",
+    ]
+    help_map["historico_solicitacoes"] = [
+        "Meus pedidos",
+        "",
+        "1) Aqui aparecem as solicitacoes feitas pelo jardineiro.",
+        "2) Toque em um pedido para abrir os detalhes.",
+        "3) 'Convertida' significa que virou uma entrega/checklist.",
+        "4) 'Cancelada' mostra o motivo quando ele foi informado.",
+        "5) 'Observacao da analise' mostra ajustes feitos por admin ou supervisor.",
+    ]
+    help_map["historico"] = [
+        "Historico",
+        "",
+        "1) Use o campo 'Exibir' para alternar entre checklists concluidos e historico de solicitacoes.",
+        "2) Em 'Checklists concluidos', voce pode usar os filtros por nome, data e pendencia.",
+        "3) Em 'Historico de solicitacoes', aparecem apenas pedidos ja analisados.",
+        "4) Solicitacoes pendentes continuam na aba 'Solicitacoes'.",
+        "5) Toque em um item para abrir os detalhes.",
+        "6) O ADMIN pode liberar ou bloquear essa aba para supervisores no topo.",
+    ]
+    help_map["historico_solicitacoes_admin"] = [
+        "Historico de solicitacoes",
+        "",
+        "1) Selecione 'Historico de solicitacoes' no campo 'Exibir'.",
+        "2) Aqui aparecem os pedidos ja convertidos, cancelados ou expirados.",
+        "3) Pedidos ainda pendentes continuam na aba 'Solicitacoes'.",
+        "4) Toque em um item para abrir local, itens e observacoes da analise.",
+        "5) Se a lista nao carregar, toque em 'Atualizar'.",
+        "6) Se aparecer aviso de backend desatualizado, publique ou reinicie o backend.",
+    ]
+    help_sync_map["solicitacao"] = [
+        "Offline / Sync:",
+        "1) O envio da solicitacao precisa internet para confirmar no servidor.",
+        "2) Se a internet falhar, confira o botao 'Sync' e tente novamente depois.",
+        "3) A confirmacao na tela so vale quando o pedido foi aceito pela API.",
+    ]
+    help_sync_map["historico_solicitacoes"] = [
+        "Offline / Sync:",
+        "1) O historico depende do servidor para trazer os status mais novos.",
+        "2) Se o app estiver sem internet, alguns pedidos podem nao aparecer atualizados.",
+        "3) Toque em 'Sync' e depois volte na tela para conferir novamente.",
+    ]
+    help_sync_map["historico"] = [
+        "Offline / Sync:",
+        "1) Em 'Checklists concluidos', registros offline podem aparecer como PENDENTE_SYNC.",
+        "2) Em 'Historico de solicitacoes', a lista depende do backend atualizado.",
+        "3) Toque em 'Atualizar' depois do Sync para recarregar os dados.",
+    ]
+    help_sync_map["historico_solicitacoes_admin"] = help_sync_map["historico"]
 
     help_title = ft.Text("", size=18, weight="bold")
     help_body = ft.Column([], tight=True, spacing=6, scroll=ft.ScrollMode.AUTO)
@@ -3798,6 +4329,8 @@ def main(page: ft.Page):
 
     def abrir_ajuda(e=None):
         key = aba_atual.get("key", "coleta")
+        if key == "historico" and modo_historico_admin_solicitacoes():
+            key = "historico_solicitacoes_admin"
         linhas = list(help_map.get(key, ["Ajuda", "", "Sem instruções para esta aba."]))
         sync_linhas = help_sync_map.get(key, [])
         if sync_linhas:
@@ -3957,7 +4490,11 @@ def main(page: ft.Page):
                 if i == 0:
                     aba_atual["key"] = "solicitacao"
                     main_content.content = solicitacao_view
-                    render_lista_ferramentas_solicitacao()
+                    atualizar_visibilidade_fluxo_solicitacao()
+                    if solicitacao_fluxo_state["ativo"]:
+                        render_lista_ferramentas_solicitacao()
+                    else:
+                        page.update()
                 else:
                     aba_atual["key"] = "historico_solicitacoes"
                     main_content.content = historico_solicitacoes_view
@@ -4033,6 +4570,7 @@ def main(page: ft.Page):
             usuario["id"] = u["id"]
             usuario["username"] = u["username"]
             usuario["role"] = u["role"]
+            repo.set_auth_context(usuario)
             salvar_preferencia_login()
 
             toast(f"Bem-vindo {usuario['username']} ({usuario['role']})")

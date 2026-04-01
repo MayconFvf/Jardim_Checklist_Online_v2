@@ -96,6 +96,12 @@
   ],
   "ui_cache::movimentos_abertos": [
     {
+      "id": 27,
+      "jardineiro_nome": "jard1",
+      "dt_coleta": "2026-04-01 20:36:44.06098+00",
+      "supervisor_nome": "SUPERVISOR"
+    },
+    {
       "id": 25,
       "jardineiro_nome": "Maria",
       "dt_coleta": "2026-03-31 19:37:56.888474+00",
@@ -109,6 +115,16 @@
     }
   ],
   "ui_cache::movimentos_finalizados_300": [
+    {
+      "id": 26,
+      "jardineiro_nome": "jard1",
+      "dt_coleta": "2026-04-01 19:21:19.862899+00",
+      "dt_entrega": "2026-04-01 19:22:16.329813+00",
+      "status": "OK",
+      "observacao": null,
+      "supervisor_id": 1,
+      "supervisor_nome": "ADMIN"
+    },
     {
       "id": 23,
       "jardineiro_nome": "ricardo",
@@ -312,8 +328,8 @@
     }
   ],
   "ui_cache::login_remember": true,
-  "ui_cache::login_username": "jard1",
-  "ui_cache::config_supervisor_pode_ver_historico": false,
+  "ui_cache::login_username": "admin",
+  "ui_cache::config_supervisor_pode_ver_historico": true,
   "ui_cache::itens_detalhado_23": [
     {
       "movimento_id": 23,
@@ -388,6 +404,74 @@
       "regularizado_em": null,
       "ferramenta_nome": "Tesoura",
       "ferramenta_categoria": "Poda"
+    }
+  ],
+  "ui_cache::itens_movimento_26": [
+    {
+      "ferramenta_id": 7,
+      "qtd_coletada": 1
+    }
+  ],
+  "ui_cache::itens_movimento_25": [],
+  "ui_cache::movimento_aberto_26": {
+    "id": 26,
+    "jardineiro_nome": "jard1",
+    "dt_coleta": "2026-04-01 19:21:19.862899+00",
+    "dt_entrega": null,
+    "status": "ABERTO",
+    "observacao": null,
+    "supervisor_id": 1,
+    "supervisor_nome": "ADMIN",
+    "justificativa_falta": null,
+    "solicitacao_id": 1
+  },
+  "ui_cache::itens_coletados_26": [
+    {
+      "movimento_id": 26,
+      "ferramenta_id": 7,
+      "qtd_coletada": 1,
+      "qtd_entregue": 0,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "ferramenta_nome": "Luvas",
+      "ferramenta_categoria": "EPI"
+    }
+  ],
+  "ui_cache::itens_detalhado_26": [
+    {
+      "movimento_id": 26,
+      "ferramenta_id": 7,
+      "qtd_coletada": 1,
+      "qtd_entregue": 1,
+      "status_item": "PENDENTE",
+      "obs_item": null,
+      "regularizado_em": null,
+      "regularizado_obs": null,
+      "ferramenta_nome": "Luvas",
+      "ferramenta_categoria": "EPI",
+      "status_calc": "OK"
+    }
+  ],
+  "ui_cache::itens_movimento_27": [
+    {
+      "ferramenta_id": 6,
+      "qtd_coletada": 1
+    }
+  ],
+  "ui_cache::movimento_aberto_27": {
+    "id": 27,
+    "jardineiro_nome": "jard1",
+    "supervisor_nome": "admin",
+    "dt_coleta": "2026-04-01T17:38:00-03:00"
+  },
+  "ui_cache::itens_coletados_27": [
+    {
+      "ferramenta_id": 6,
+      "ferramenta_nome": "Enxada",
+      "ferramenta_categoria": "Solo",
+      "qtd_coletada": 1,
+      "qtd_entregue": 0
     }
   ]
 }

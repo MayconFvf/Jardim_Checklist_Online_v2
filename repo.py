@@ -15,11 +15,24 @@ DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "2"))    # tentativas extras alé
 OFFLINE_SENTINEL = "OFFLINE_QUEUED"
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 OFFLINE_QUEUE_CB = None  # callback que o app.py registra
+AUTH_CONTEXT: dict = {}
 
 
 def set_offline_queue_callback(cb):
     global OFFLINE_QUEUE_CB
     OFFLINE_QUEUE_CB = cb
+
+
+def set_auth_context(user: dict | None):
+    AUTH_CONTEXT.clear()
+    if isinstance(user, dict):
+        AUTH_CONTEXT.update(
+            {
+                "id": user.get("id"),
+                "username": user.get("username"),
+                "role": user.get("role"),
+            }
+        )
 
 
 def is_offline_queued(value) -> bool:
@@ -31,9 +44,12 @@ def _headers(user: dict | None = None) -> dict:
         "accept": "application/json",
         # NÃO força Connection: close aqui (pode atrapalhar keep-alive/Cloudflare)
     }
-    if user and user.get("id") and user.get("role"):
-        h["x-user-id"] = str(user["id"])
-        h["x-role"] = str(user["role"])
+    ctx = user if user and user.get("id") and user.get("role") else AUTH_CONTEXT
+    if ctx and ctx.get("id") and ctx.get("role"):
+        h["x-user-id"] = str(ctx["id"])
+        h["x-role"] = str(ctx["role"])
+        if ctx.get("username"):
+            h["x-username"] = str(ctx["username"])
     return h
 
 
@@ -507,9 +523,12 @@ def ativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> boo
 # SOLICITAÇÕES (JARDINEIRO)
 # =========================
 
-def criar_solicitacao(observacao: str, itens: dict[int, int], user: dict | None = None) -> int:
+def criar_solicitacao(local_obra: str, itens: dict[int, int], user: dict | None = None) -> int:
+    local_obra = (local_obra or "").strip()
     payload = {
-        "observacao": (observacao or "").strip(),
+        "local_obra": local_obra,
+        # Mantem compatibilidade com servidores antigos durante deploy.
+        "observacao": local_obra,
         "itens": {int(k): int(v) for k, v in itens.items()},
     }
     r = _request(
@@ -545,10 +564,31 @@ def listar_solicitacoes(status: str | None = None, user: dict | None = None) -> 
     return _raise_for_api(r)
 
 
-def aprovar_solicitacao(solicitacao_id: int, user: dict | None = None) -> int:
+def listar_historico_solicitacoes(status: str | None = None, user: dict | None = None) -> list[dict]:
+    params = {}
+    if status:
+        params["status"] = status
+
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/solicitacoes/historico",
+        params=params,
+        headers=_headers(user),
+    )
+    return _raise_for_api(r)
+
+
+def aprovar_solicitacao(
+    solicitacao_id: int,
+    user: dict | None = None,
+    observacao: str = "",
+) -> int:
+    payload = {"observacao": (observacao or "").strip()}
+
     r = _request(
         "POST",
         f"{API_BASE_URL}/solicitacoes/{int(solicitacao_id)}/aprovar",
+        json=payload,
         headers=_headers(user),
     )
     data = _raise_for_api(r)
@@ -557,10 +597,17 @@ def aprovar_solicitacao(solicitacao_id: int, user: dict | None = None) -> int:
     return int(data["movimento_id"])
 
 
-def cancelar_solicitacao(solicitacao_id: int, user: dict | None = None) -> bool:
+def cancelar_solicitacao(
+    solicitacao_id: int,
+    user: dict | None = None,
+    observacao: str = "",
+) -> bool:
+    payload = {"observacao": (observacao or "").strip()}
+
     r = _request(
         "POST",
         f"{API_BASE_URL}/solicitacoes/{int(solicitacao_id)}/cancelar",
+        json=payload,
         headers=_headers(user),
     )
     data = _raise_for_api(r)

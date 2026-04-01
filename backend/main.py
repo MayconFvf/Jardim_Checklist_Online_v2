@@ -2,6 +2,8 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import traceback
+
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -43,7 +45,58 @@ def require_admin_or_supervisor(user: dict):
 def require_jardineiro(user: dict):
     if user.get("role") != "JARDINEIRO":
         raise HTTPException(status_code=403, detail="Acesso restrito ao JARDINEIRO.")
-    
+
+
+def _load_user_session(user_id: int) -> dict:
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT id, username, role, ativo
+            FROM usuarios
+            WHERE id=%s
+            LIMIT 1
+            """,
+            (int(user_id),),
+        )
+        row = cur.fetchone()
+
+    if not row:
+        raise HTTPException(status_code=401, detail="UsuÃ¡rio da sessÃ£o nÃ£o encontrado.")
+    if int(row.get("ativo") or 0) != 1:
+        raise HTTPException(status_code=403, detail="UsuÃ¡rio desativado.")
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "role": str(row["role"] or "").upper(),
+    }
+
+
+def require_user(x_user_id: int | None, x_role: str | None) -> dict:
+    if not x_user_id or not x_role:
+        raise HTTPException(status_code=401, detail="NÃ£o autenticado (faltou header).")
+
+    user = _load_user_session(int(x_user_id))
+    role_req = str(x_role).upper()
+    if user["role"] != role_req:
+        raise HTTPException(status_code=403, detail="SessÃ£o invÃ¡lida para este perfil.")
+    return user
+
+
+def require_historico_access(user: dict):
+    if user.get("role") == "ADMIN":
+        return
+    if user.get("role") != "SUPERVISOR":
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso restrito ao ADMIN ou SUPERVISOR.",
+        )
+    if not get_app_config_bool(CONFIG_KEY_SUPERVISOR_HISTORICO, default=False):
+        raise HTTPException(
+            status_code=403,
+            detail="O administrador desativou o historico para supervisores.",
+        )
+
 def _config_bool_from_db_value(value: Any, default: bool = False) -> bool:
     if value is None:
         return bool(default)
@@ -85,11 +138,26 @@ def set_app_config_bool(chave: str, valor: bool) -> bool:
 def require_historico_access(user: dict):
     if user.get("role") == "ADMIN":
         return
+    if user.get("role") != "SUPERVISOR":
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso restrito ao ADMIN ou SUPERVISOR.",
+        )
     if not get_app_config_bool(CONFIG_KEY_SUPERVISOR_HISTORICO, default=False):
         raise HTTPException(
             status_code=403,
             detail="O administrador desativou o historico para supervisores.",
         )
+
+
+# Sobrescreve o handler inicial para evitar expor detalhes internos em produÃ§Ã£o.
+@app.exception_handler(Exception)
+async def safe_global_exception_handler(request: Request, exc: Exception):
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Erro interno do servidor."},
+    )
 
 
 # =========================
@@ -162,6 +230,7 @@ class RegularizarIn(BaseModel):
     observacao: str | None = None
 
 class SolicitacaoCriarIn(BaseModel):
+    local_obra: str | None = None
     observacao: str | None = None
     itens: Dict[int, int]  # ferramenta_id -> qtd_solicitada
 
@@ -643,18 +712,20 @@ def criar_solicitacao(
     if not itens_normalizados:
         raise HTTPException(status_code=400, detail="Nenhuma quantidade válida informada.")
 
+    local_obra = ((data.local_obra or data.observacao or "").strip() or None)
+
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
             """
             INSERT INTO solicitacoes (
                 jardineiro_id, jardineiro_nome, status,
-                dt_solicitacao, dt_expiracao, observacao
+                dt_solicitacao, dt_expiracao, local_obra, observacao
             )
-            VALUES (%s, %s, 'SOLICITADA', NOW(), (NOW() + INTERVAL '24 hours')::text, %s)
+            VALUES (%s, %s, 'SOLICITADA', NOW(), (NOW() + INTERVAL '24 hours')::text, %s, NULL)
             RETURNING id
             """,
-            (user["id"], jardineiro_nome, (data.observacao or "").strip() or None),
+            (user["id"], jardineiro_nome, local_obra),
         )
         row = cur.fetchone()
         solicitacao_id = int(row[0])
@@ -720,6 +791,41 @@ def listar_solicitacoes_pendentes(
         return cur.fetchall()
 
 
+@app.get("/solicitacoes/historico")
+def listar_historico_solicitacoes(
+    status: str | None = None,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    expirar_solicitacoes_vencidas()
+
+    filtros = ["status <> 'SOLICITADA'"]
+    params: list = []
+
+    status_limpo = (status or "").strip().upper()
+    if status_limpo:
+        filtros = ["status=%s"]
+        params.append(status_limpo)
+
+    where_clause = " AND ".join(filtros) if filtros else "1=1"
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            f"""
+            SELECT *
+            FROM solicitacoes
+            WHERE {where_clause}
+            ORDER BY id DESC
+            """,
+            tuple(params),
+        )
+        return cur.fetchall()
+
+
 @app.get("/solicitacoes/{solicitacao_id}/itens")
 def listar_itens_solicitacao(
     solicitacao_id: int,
@@ -772,6 +878,7 @@ def cancelar_solicitacao(
     x_role: str | None = Header(default=None),
 ):
     user = require_user(x_user_id, x_role)
+    motivo_cancelamento = (data.observacao or "").strip() or None
 
     expirar_solicitacoes_vencidas()
 
@@ -790,7 +897,9 @@ def cancelar_solicitacao(
                 raise HTTPException(status_code=403, detail="Você só pode cancelar sua própria solicitação.")
             cancelado_por_nome = sol["jardineiro_nome"]
         elif user["role"] in ("ADMIN", "SUPERVISOR"):
-            cancelado_por_nome = user["role"]
+            if not motivo_cancelamento:
+                raise HTTPException(status_code=400, detail="Informe o motivo do cancelamento.")
+            cancelado_por_nome = user["username"]
         else:
             raise HTTPException(status_code=403, detail="Sem permissão para cancelar esta solicitação.")
 
@@ -809,7 +918,7 @@ def cancelar_solicitacao(
             (
                 user["id"],
                 cancelado_por_nome,
-                (data.observacao or "").strip() or None,
+                motivo_cancelamento,
                 solicitacao_id,
             ),
         )
@@ -911,7 +1020,7 @@ def remover_item_solicitacao(
                 """,
                 (
                     user["id"],
-                    user["role"],
+                    user["username"],
                     "Todos os itens foram removidos na análise da solicitação.",
                     solicitacao_id,
                 ),
@@ -930,6 +1039,7 @@ def aprovar_solicitacao(
 ):
     user = require_user(x_user_id, x_role)
     require_admin_or_supervisor(user)
+    observacao_analise = (data.observacao or "").strip() or None
 
     expirar_solicitacoes_vencidas()
 
@@ -992,8 +1102,8 @@ def aprovar_solicitacao(
             (
                 sol["jardineiro_nome"],
                 user["id"],
-                user["role"],
-                (data.observacao or "").strip() or None,
+                user["username"],
+                None,
                 solicitacao_id,
             ),
         )
@@ -1016,10 +1126,23 @@ def aprovar_solicitacao(
                 aprovado_por_id=%s,
                 aprovado_por_nome=%s,
                 dt_aprovacao=NOW(),
-                movimento_id=%s
+                movimento_id=%s,
+                observacao = CASE
+                    WHEN %s IS NULL THEN observacao
+                    WHEN observacao IS NULL OR observacao = '' THEN %s
+                    ELSE observacao || ' | ' || %s
+                END
             WHERE id=%s
             """,
-            (user["id"], user["role"], movimento_id, solicitacao_id),
+            (
+                user["id"],
+                user["username"],
+                movimento_id,
+                observacao_analise,
+                observacao_analise,
+                observacao_analise,
+                solicitacao_id,
+            ),
         )
 
         conn.commit()
@@ -1030,7 +1153,13 @@ def aprovar_solicitacao(
 # MOVIMENTOS (Coleta/Entrega)
 # =========================
 @app.post("/movimentos")
-def criar_movimento(data: MovimentoIn):
+def criar_movimento(
+    data: MovimentoIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     jard = (data.jardineiro_nome or "").strip()
     if not jard:
         raise HTTPException(status_code=400, detail="Informe o nome do jardineiro.")
@@ -1052,7 +1181,7 @@ def criar_movimento(data: MovimentoIn):
             VALUES (%s, NOW(), 'ABERTO', %s, %s)
             RETURNING id
             """,
-            (jard, data.supervisor_id, data.supervisor_nome),
+            (jard, user["id"], user["username"]),
         )
 
         row = cur2.fetchone()
@@ -1062,7 +1191,12 @@ def criar_movimento(data: MovimentoIn):
         return {"id": int(row[0])}
 
 @app.get("/movimentos/abertos")
-def listar_movimentos_abertos():
+def listar_movimentos_abertos(
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -1114,7 +1248,13 @@ def listar_movimentos_finalizados(
         return cur.fetchall()
 
 @app.get("/movimentos/aberto/{movimento_id}")
-def carregar_movimento_aberto(movimento_id: int):
+def carregar_movimento_aberto(
+    movimento_id: int,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -1126,7 +1266,13 @@ def carregar_movimento_aberto(movimento_id: int):
 
 
 @app.get("/movimentos/{movimento_id}/itens")
-def listar_itens_movimento(movimento_id: int):
+def listar_itens_movimento(
+    movimento_id: int,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -1153,7 +1299,15 @@ def listar_itens_movimento(movimento_id: int):
 
 
 @app.post("/movimentos/{movimento_id}/itens/{ferramenta_id}/coletado")
-def definir_item_coletado(movimento_id: int, ferramenta_id: int, data: ItemColetadoIn):
+def definir_item_coletado(
+    movimento_id: int,
+    ferramenta_id: int,
+    data: ItemColetadoIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     qtd = int(data.qtd or 0)
     if qtd < 0:
         qtd = 0
@@ -1211,7 +1365,14 @@ def definir_item_coletado(movimento_id: int, ferramenta_id: int, data: ItemColet
 
 
 @app.delete("/movimentos/{movimento_id}/itens/{ferramenta_id}")
-def remover_item_movimento(movimento_id: int, ferramenta_id: int):
+def remover_item_movimento(
+    movimento_id: int,
+    ferramenta_id: int,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -1223,7 +1384,13 @@ def remover_item_movimento(movimento_id: int, ferramenta_id: int):
 
 
 @app.get("/movimentos/{movimento_id}/itens_coletados")
-def listar_itens_coletados(movimento_id: int):
+def listar_itens_coletados(
+    movimento_id: int,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -1249,7 +1416,14 @@ def listar_itens_coletados(movimento_id: int):
 
 
 @app.post("/movimentos/{movimento_id}/entregas")
-def salvar_entregas_do_movimento(movimento_id: int, data: EntregasIn):
+def salvar_entregas_do_movimento(
+    movimento_id: int,
+    data: EntregasIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     entregas = data.entregas or {}
 
     with get_conn() as conn:
@@ -1299,7 +1473,14 @@ def salvar_entregas_do_movimento(movimento_id: int, data: EntregasIn):
 
 
 @app.post("/movimentos/{movimento_id}/finalizar")
-def finalizar_movimento(movimento_id: int, data: FinalizarIn):
+def finalizar_movimento(
+    movimento_id: int,
+    data: FinalizarIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
     observacao = (data.observacao or "").strip() or None
     justificativa_falta = (data.justificativa_falta or "").strip() or None
 
