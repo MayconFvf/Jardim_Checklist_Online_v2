@@ -2,7 +2,9 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import os
 import traceback
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import JSONResponse
@@ -11,9 +13,14 @@ from typing import Optional, Dict, Any, List
 
 from psycopg2.extras import RealDictCursor
 
-from database import get_conn
-from db import init_db
-from auth import hash_senha
+try:
+    from .database import EXPECTED_SUPABASE_HOST, get_conn, resolve_database_url
+    from .db import init_db
+    from .auth import hash_senha
+except ImportError:
+    from database import EXPECTED_SUPABASE_HOST, get_conn, resolve_database_url
+    from db import init_db
+    from auth import hash_senha
 
 app = FastAPI(title="Jardim Checklist API", version="1.0.0")
 CONFIG_KEY_SUPERVISOR_HISTORICO = "supervisor_pode_ver_historico"
@@ -166,11 +173,46 @@ async def safe_global_exception_handler(request: Request, exc: Exception):
 @app.on_event("startup")
 def startup():
     init_db()
+    db_url = resolve_database_url()
+    if db_url:
+        parsed = urlparse(db_url)
+        source = "SUPABASE_DATABASE_URL" if os.getenv("SUPABASE_DATABASE_URL") else "DATABASE_URL"
+        print(
+            f"[startup] banco={source} host={parsed.hostname} db={parsed.path.lstrip('/')} user={parsed.username}"
+        )
 
 
 @app.get("/")
 def root():
     return {"status": "API ONLINE"}
+
+
+@app.get("/health/db-target")
+def health_db_target():
+    db_url = resolve_database_url()
+    parsed = urlparse(db_url)
+    host = (parsed.hostname or "").strip().lower()
+    source = "SUPABASE_DATABASE_URL" if os.getenv("SUPABASE_DATABASE_URL") else "DATABASE_URL"
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT COUNT(*)::int AS total FROM ferramentas")
+        ferramentas_total = int((cur.fetchone() or {}).get("total") or 0)
+        cur.execute("SELECT COUNT(*)::int AS total FROM usuarios")
+        usuarios_total = int((cur.fetchone() or {}).get("total") or 0)
+
+    return {
+        "ok": True,
+        "env_source": source,
+        "host": host,
+        "expected_host": EXPECTED_SUPABASE_HOST,
+        "host_match": bool(host and host == EXPECTED_SUPABASE_HOST),
+        "database": parsed.path.lstrip("/"),
+        "counts": {
+            "ferramentas": ferramentas_total,
+            "usuarios": usuarios_total,
+        },
+    }
 
 
 # =========================

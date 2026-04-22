@@ -1,5 +1,4 @@
 # backend/db.py
-import os
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -9,16 +8,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+try:
+    from .database import resolve_database_url
+except ImportError:
+    from database import resolve_database_url
 
 def now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 @contextmanager
 def get_conn():
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL não definido. Crie backend/.env ou $env:DATABASE_URL no PowerShell.")
-    conn = psycopg2.connect(DATABASE_URL)
+    db_url = resolve_database_url()
+    conn = psycopg2.connect(db_url)
     try:
         yield conn
     finally:
@@ -49,7 +50,7 @@ def init_db():
             ativo INTEGER NOT NULL DEFAULT 1
         );
         """)
-                # migração safe: adiciona quantidade_total se ainda não existir
+                # migracao safe: adiciona quantidade_total se ainda nao existir
         cur.execute("""
         ALTER TABLE ferramentas
         ADD COLUMN IF NOT EXISTS quantidade_total INTEGER NOT NULL DEFAULT 1;
@@ -168,14 +169,17 @@ def init_db():
         );
         """)
 
-        # admin padrão (se não existir)
+        # admin padrao (se nao existir)
         cur.execute("SELECT 1 FROM usuarios WHERE username=%s LIMIT 1", ("admin",))
         exists = cur.fetchone()
 
         if not exists:
-            # senha_hash você já faz no main com hash_senha; aqui vamos criar admin "1234"
-            # IMPORTANTE: você tem que usar o MESMO hash_senha do auth.py
-            from auth import hash_senha
+            # senha_hash voce ja faz no main com hash_senha; aqui vamos criar admin "1234"
+            # IMPORTANTE: voce tem que usar o MESMO hash_senha do auth.py
+            try:
+                from .auth import hash_senha
+            except ImportError:
+                from auth import hash_senha
             cur.execute(
                 "INSERT INTO usuarios (username, senha_hash, role, ativo, criado_em) VALUES (%s, %s, 'ADMIN', 1, %s)",
                 ("admin", hash_senha("1234"), now_iso()),
@@ -190,7 +194,7 @@ def init_db():
             ("supervisor_pode_ver_historico", "0"),
         )
 
-                # migrações seguras
+                # migracoes seguras
         ensure_column(cur, "ferramentas", "quantidade_total", "INTEGER NOT NULL DEFAULT 1")
         ensure_column(cur, "movimentos", "justificativa_falta", "TEXT")
         ensure_column(cur, "movimentos", "solicitacao_id", "INTEGER")
@@ -199,3 +203,4 @@ def init_db():
         ensure_column(cur, "solicitacoes", "movimento_id", "INTEGER")
         
         conn.commit()
+
