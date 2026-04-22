@@ -14,11 +14,21 @@ from typing import Optional, Dict, Any, List
 from psycopg2.extras import RealDictCursor
 
 try:
-    from .database import EXPECTED_SUPABASE_HOST, get_conn, resolve_database_url
+    from .database import (
+        EXPECTED_SUPABASE_HOST,
+        EXPECTED_SUPABASE_HOSTS,
+        get_conn,
+        resolve_database_url,
+    )
     from .db import init_db
     from .auth import hash_senha
 except ImportError:
-    from database import EXPECTED_SUPABASE_HOST, get_conn, resolve_database_url
+    from database import (
+        EXPECTED_SUPABASE_HOST,
+        EXPECTED_SUPABASE_HOSTS,
+        get_conn,
+        resolve_database_url,
+    )
     from db import init_db
     from auth import hash_senha
 
@@ -194,6 +204,9 @@ def health_db_target():
     host = (parsed.hostname or "").strip().lower()
     source = "SUPABASE_DATABASE_URL" if os.getenv("SUPABASE_DATABASE_URL") else "DATABASE_URL"
 
+    expected_hosts = [h for h in EXPECTED_SUPABASE_HOSTS if h]
+    host_match = (host in expected_hosts) if expected_hosts else bool(host)
+
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("SELECT COUNT(*)::int AS total FROM ferramentas")
@@ -206,7 +219,8 @@ def health_db_target():
         "env_source": source,
         "host": host,
         "expected_host": EXPECTED_SUPABASE_HOST,
-        "host_match": bool(host and host == EXPECTED_SUPABASE_HOST),
+        "expected_hosts": expected_hosts,
+        "host_match": host_match,
         "database": parsed.path.lstrip("/"),
         "counts": {
             "ferramentas": ferramentas_total,

@@ -6,10 +6,21 @@ from contextlib import contextmanager
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-EXPECTED_SUPABASE_HOST = os.getenv(
-    "EXPECTED_SUPABASE_HOST",
-    "db.irsxglvkqsahjrygwofo.supabase.co",
-).strip().lower()
+SUPABASE_HOST_SUFFIXES = (".supabase.co", ".pooler.supabase.com")
+
+
+def _load_expected_hosts() -> list[str]:
+    raw_hosts = os.getenv("EXPECTED_SUPABASE_HOSTS") or os.getenv("EXPECTED_SUPABASE_HOST", "")
+    hosts: list[str] = []
+    for h in (raw_hosts or "").split(","):
+        h = (h or "").strip().lower()
+        if h:
+            hosts.append(h)
+    return hosts
+
+
+EXPECTED_SUPABASE_HOSTS = _load_expected_hosts()
+EXPECTED_SUPABASE_HOST = EXPECTED_SUPABASE_HOSTS[0] if EXPECTED_SUPABASE_HOSTS else ""
 
 
 def _extract_db_host(db_url: str) -> str:
@@ -27,13 +38,15 @@ def resolve_database_url() -> str:
             "Banco nao definido. Configure SUPABASE_DATABASE_URL com a URL do Supabase."
         )
     host = _extract_db_host(db_url)
-    if not host.endswith(".supabase.co"):
+    if not any(host.endswith(suffix) for suffix in SUPABASE_HOST_SUFFIXES):
         raise RuntimeError(
-            "Banco invalido para este projeto. Use apenas URL do Supabase (*.supabase.co)."
+            "Banco invalido para este projeto. Use URL do Supabase direto (*.supabase.co) "
+            "ou pooler (*.pooler.supabase.com)."
         )
-    if EXPECTED_SUPABASE_HOST and host != EXPECTED_SUPABASE_HOST:
+    if EXPECTED_SUPABASE_HOSTS and host not in EXPECTED_SUPABASE_HOSTS:
+        expected_hosts_str = ", ".join(EXPECTED_SUPABASE_HOSTS)
         raise RuntimeError(
-            f"Host do banco divergente. Esperado: {EXPECTED_SUPABASE_HOST} | Atual: {host}"
+            f"Host do banco divergente. Esperado um de: {expected_hosts_str} | Atual: {host}"
         )
     return db_url
 
