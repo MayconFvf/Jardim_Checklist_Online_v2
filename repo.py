@@ -1,16 +1,19 @@
-# repo.py (RAIZ DO APP FLET) - CORRIGIDO
+﻿# repo.py (RAIZ DO APP FLET) - CORRIGIDO
 import os
 import time
 import requests
+from requests.adapters import HTTPAdapter
 
 API_BASE_URL = os.getenv("API_BASE_URL", "https://jardim-checklist-api.onrender.com").rstrip("/")
 
-# Session reutilizável
+# Session reutilizÃ¡vel
 SESSION = requests.Session()
 SESSION.trust_env = True
+SESSION.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=0))
+SESSION.mount("http://", HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=0))
 
-DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "120"))  # aumentei (Render pode demorar)
-DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "2"))    # tentativas extras além da 1ª
+DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "25"))  # Render pode acordar frio e demorar na 1Âª resposta
+DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "1"))    # tentativas extras alÃ©m da 1Âª
 
 OFFLINE_SENTINEL = "OFFLINE_QUEUED"
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -42,7 +45,7 @@ def is_offline_queued(value) -> bool:
 def _headers(user: dict | None = None) -> dict:
     h = {
         "accept": "application/json",
-        # NÃO força Connection: close aqui (pode atrapalhar keep-alive/Cloudflare)
+        # NÃƒO forÃ§a Connection: close aqui (pode atrapalhar keep-alive/Cloudflare)
     }
     ctx = user if user and user.get("id") and user.get("role") else AUTH_CONTEXT
     if ctx and ctx.get("id") and ctx.get("role"):
@@ -207,9 +210,9 @@ def _sync_http_item(item: dict):
 
     detail = _detail_text(r).lower()
     if r.status_code == 400 and method == "POST":
-        if "/ferramentas" in url and ("duplicate" in detail or "unique" in detail or "jÃ¡ existe" in detail):
+        if "/ferramentas" in url and ("duplicate" in detail or "unique" in detail or "jÃƒÂ¡ existe" in detail):
             return True, None
-        if "/usuarios" in url and ("duplicate" in detail or "unique" in detail or "jÃ¡ existe" in detail):
+        if "/usuarios" in url and ("duplicate" in detail or "unique" in detail or "jÃƒÂ¡ existe" in detail):
             return True, None
 
     return False, item
@@ -436,7 +439,7 @@ def redefinir_senha_usuario(user_id: int, senha: str, user_admin: dict | None = 
             headers=_headers(user_admin),
         )
     except requests.RequestException:
-        raise Exception("Sem conexão para redefinir a senha agora. Tente novamente com internet.") from None
+        raise Exception("Sem conexÃ£o para redefinir a senha agora. Tente novamente com internet.") from None
     _raise_for_api(r)
     return True
 
@@ -520,7 +523,7 @@ def ativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> boo
     return True
 
 # =========================
-# SOLICITAÇÕES (JARDINEIRO)
+# SOLICITAÃ‡Ã•ES (JARDINEIRO)
 # =========================
 
 def criar_solicitacao(local_obra: str, itens: dict[int, int], user: dict | None = None) -> int:
@@ -748,7 +751,7 @@ def finalizar_movimento(
 
 
 # =========================
-# HISTÓRICO / REGULARIZAÇÃO
+# HISTÃ“RICO / REGULARIZAÃ‡ÃƒO
 # =========================
 def listar_movimentos_finalizados(limit: int = 300, user: dict | None = None) -> list[dict]:
     r = _request(
@@ -820,3 +823,5 @@ def marcar_alerta_como_lido(alerta_id: int, user: dict | None = None) -> bool:
     if is_offline_queued(data):
         return OFFLINE_SENTINEL
     return True
+
+

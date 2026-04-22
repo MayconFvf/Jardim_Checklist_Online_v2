@@ -1,29 +1,17 @@
 # backend/db.py
-from contextlib import contextmanager
 from datetime import datetime
 
-import psycopg2
-from psycopg2.extras import RealDictCursor
 from dotenv import load_dotenv
 
 load_dotenv()
 
 try:
-    from .database import resolve_database_url
+    from .database import get_conn
 except ImportError:
-    from database import resolve_database_url
+    from database import get_conn
 
 def now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-@contextmanager
-def get_conn():
-    db_url = resolve_database_url()
-    conn = psycopg2.connect(db_url)
-    try:
-        yield conn
-    finally:
-        conn.close()
 
 def ensure_column(cur, table: str, col: str, coldef: str):
     cur.execute("""
@@ -201,6 +189,15 @@ def init_db():
         ensure_column(cur, "solicitacoes", "local_obra", "TEXT")
         ensure_column(cur, "solicitacoes", "observacao", "TEXT")
         ensure_column(cur, "solicitacoes", "movimento_id", "INTEGER")
+
+        # indices para reduzir latencia nas rotas mais acessadas
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_movimentos_status_id ON movimentos (status, id DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_movimentos_status_jard ON movimentos (status, jardineiro_nome)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_movimentos_itens_ferramenta ON movimentos_itens (ferramenta_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_solicitacoes_status_id ON solicitacoes (status, id DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_solicitacoes_jard_status ON solicitacoes (jardineiro_nome, status)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_solicitacoes_itens_ferramenta ON solicitacoes_itens (ferramenta_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_alertas_admin_lido_id ON alertas_admin (lido, id DESC)")
         
         conn.commit()
 

@@ -3,8 +3,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import os
+import time
 import traceback
 from urllib.parse import urlparse
+from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import JSONResponse
@@ -19,6 +21,7 @@ try:
         EXPECTED_SUPABASE_HOSTS,
         get_conn,
         resolve_database_url,
+        warmup_db_pool,
     )
     from .db import init_db
     from .auth import hash_senha
@@ -28,12 +31,30 @@ except ImportError:
         EXPECTED_SUPABASE_HOSTS,
         get_conn,
         resolve_database_url,
+        warmup_db_pool,
     )
     from db import init_db
     from auth import hash_senha
 
+def _safe_env_int(name: str, default: int, min_value: int = 0) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except Exception:
+        value = default
+    return max(min_value, value)
+
+
 app = FastAPI(title="Jardim Checklist API", version="1.0.0")
 CONFIG_KEY_SUPERVISOR_HISTORICO = "supervisor_pode_ver_historico"
+USER_SESSION_CACHE_TTL_SEC = _safe_env_int("USER_SESSION_CACHE_TTL_SEC", 20, min_value=0)
+SOLICITACAO_EXPIRY_SWEEP_INTERVAL_SEC = _safe_env_int(
+    "SOLICITACAO_EXPIRY_SWEEP_INTERVAL_SEC", 30, min_value=0
+)
+
+_USER_SESSION_CACHE: dict[int, tuple[float, dict]] = {}
+_USER_SESSION_CACHE_LOCK = Lock()
+_LAST_SOLICITACAO_SWEEP_TS = 0.0
+_SOLICITACAO_SWEEP_LOCK = Lock()
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
@@ -64,7 +85,52 @@ def require_jardineiro(user: dict):
         raise HTTPException(status_code=403, detail="Acesso restrito ao JARDINEIRO.")
 
 
+def _cache_user_session(user: dict):
+    if USER_SESSION_CACHE_TTL_SEC <= 0:
+        return
+    uid = int(user.get("id") or 0)
+    if uid <= 0:
+        return
+    user_copy = {
+        "id": uid,
+        "username": user.get("username"),
+        "role": str(user.get("role") or "").upper(),
+    }
+    expire_at = time.monotonic() + USER_SESSION_CACHE_TTL_SEC
+    with _USER_SESSION_CACHE_LOCK:
+        _USER_SESSION_CACHE[uid] = (expire_at, user_copy)
+
+
+def _get_cached_user_session(user_id: int) -> dict | None:
+    if USER_SESSION_CACHE_TTL_SEC <= 0:
+        return None
+    uid = int(user_id or 0)
+    if uid <= 0:
+        return None
+    with _USER_SESSION_CACHE_LOCK:
+        item = _USER_SESSION_CACHE.get(uid)
+        if not item:
+            return None
+        expire_at, user = item
+        if expire_at <= time.monotonic():
+            _USER_SESSION_CACHE.pop(uid, None)
+            return None
+        return dict(user)
+
+
+def _invalidate_user_session_cache(user_id: int | None = None):
+    with _USER_SESSION_CACHE_LOCK:
+        if user_id is None:
+            _USER_SESSION_CACHE.clear()
+            return
+        _USER_SESSION_CACHE.pop(int(user_id), None)
+
+
 def _load_user_session(user_id: int) -> dict:
+    cached = _get_cached_user_session(user_id)
+    if cached:
+        return cached
+
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
@@ -82,11 +148,13 @@ def _load_user_session(user_id: int) -> dict:
         raise HTTPException(status_code=401, detail="UsuÃ¡rio da sessÃ£o nÃ£o encontrado.")
     if int(row.get("ativo") or 0) != 1:
         raise HTTPException(status_code=403, detail="UsuÃ¡rio desativado.")
-    return {
+    user = {
         "id": int(row["id"]),
         "username": row["username"],
         "role": str(row["role"] or "").upper(),
     }
+    _cache_user_session(user)
+    return user
 
 
 def require_user(x_user_id: int | None, x_role: str | None) -> dict:
@@ -183,6 +251,9 @@ async def safe_global_exception_handler(request: Request, exc: Exception):
 @app.on_event("startup")
 def startup():
     init_db()
+    warmup_db_pool()
+    expirar_solicitacoes_vencidas(force=True)
+    _invalidate_user_session_cache()
     db_url = resolve_database_url()
     if db_url:
         parsed = urlparse(db_url)
@@ -349,7 +420,16 @@ def criar_alerta_admin(tipo: str, movimento_id: int, jardineiro_nome: str, mensa
         """, (tipo, movimento_id, jardineiro_nome, mensagem))
         conn.commit()
 
-def expirar_solicitacoes_vencidas():
+def expirar_solicitacoes_vencidas(force: bool = False):
+    global _LAST_SOLICITACAO_SWEEP_TS
+
+    if not force and SOLICITACAO_EXPIRY_SWEEP_INTERVAL_SEC > 0:
+        now_ts = time.monotonic()
+        with _SOLICITACAO_SWEEP_LOCK:
+            if (now_ts - _LAST_SOLICITACAO_SWEEP_TS) < SOLICITACAO_EXPIRY_SWEEP_INTERVAL_SEC:
+                return
+            _LAST_SOLICITACAO_SWEEP_TS = now_ts
+
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -474,7 +554,9 @@ def login(data: LoginIn):
     if row["senha_hash"] != hash_senha(senha):
         raise HTTPException(status_code=401, detail="Usuário ou senha inválidos.")
 
-    return {"id": int(row["id"]), "username": row["username"], "role": row["role"]}
+    user = {"id": int(row["id"]), "username": row["username"], "role": row["role"]}
+    _cache_user_session(user)
+    return user
 
 
 # =========================
@@ -642,6 +724,7 @@ def set_usuario_ativo(
         cur = conn.cursor()
         cur.execute("UPDATE usuarios SET ativo=%s WHERE id=%s", (ativo, uid))
         conn.commit()
+    _invalidate_user_session_cache(uid)
 
     return {"ok": True}
 
@@ -676,6 +759,7 @@ def set_usuario_senha(
             (hash_senha(senha), uid),
         )
         conn.commit()
+    _invalidate_user_session_cache(uid)
 
     return {"ok": True}
 
