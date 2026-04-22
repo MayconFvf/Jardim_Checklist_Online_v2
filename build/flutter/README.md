@@ -1,16 +1,16 @@
-# Checklist Jardinagem
+# Jardim_Checklist_Online_Final
 
 
 
 ## Template variables
 
-* `checklist_jardinagem` - project identifier (lowercase, no spaces, i.e. "snake_case") used for bundle IDs and package names.
+* `jardim_checklist_online_final` - project identifier (lowercase, no spaces, i.e. "snake_case") used for bundle IDs and package names.
 * `` - project description.
-* `checklist_jardinagem` - executable or bundle name on disk.
-* `Checklist Jardinagem` - display name shown in window titles and about app dialogs.
-* `com.mydevsolutions` - org name in reverse domain name notation, e.g. `com.mycompany.myproject`.
+* `Jardim_Checklist_Online_Final` - executable or bundle name on disk.
+* `Jardim_Checklist_Online_Final` - display name shown in window titles and about app dialogs.
+* `com.flet` - org name in reverse domain name notation, e.g. `com.mycompany.myproject`.
 * `Your Company` - the name of the company.
-* `Copyright (c) 2026 Your Company` - the copyright notice.
+* `Copyright (c) 2023 Your Company` - the copyright notice.
 
 ## Icons
 

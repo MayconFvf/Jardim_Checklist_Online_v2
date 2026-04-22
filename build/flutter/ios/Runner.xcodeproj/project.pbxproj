@@ -48,7 +48,7 @@
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
-		97C146EE1CF9000F007C117D /* Runner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "checklist_jardinagem.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		97C146EE1CF9000F007C117D /* Runner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Jardim_Checklist_Online_Final.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		97C146FB1CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		97C146FD1CF9000F007C117D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		97C147001CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -158,7 +158,7 @@
 			dependencies = (
 			);
 			name = Runner;
-			productName = "checklist_jardinagem";
+			productName = "Jardim_Checklist_Online_Final";
 			productReference = 97C146EE1CF9000F007C117D /* Runner.app */;
 			productType = "com.apple.product-type.application";
 		};
@@ -371,8 +371,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.mydevsolutions.checklist-jardinagem;
-				PRODUCT_NAME = "checklist_jardinagem";
+				PRODUCT_BUNDLE_IDENTIFIER = com.flet.jardim-checklist-online-final;
+				PRODUCT_NAME = "Jardim_Checklist_Online_Final";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				VERSIONING_SYSTEM = "apple-generic";
@@ -388,12 +388,12 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.mydevsolutions.checklist-jardinagem.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.flet.jardim-checklist-online-final.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/checklist_jardinagem.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/checklist_jardinagem";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Jardim_Checklist_Online_Final.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Jardim_Checklist_Online_Final";
 			};
 			name = Debug;
 		};
@@ -406,10 +406,10 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.mydevsolutions.checklist-jardinagem.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.flet.jardim-checklist-online-final.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/checklist_jardinagem.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/checklist_jardinagem";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Jardim_Checklist_Online_Final.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Jardim_Checklist_Online_Final";
 			};
 			name = Release;
 		};
@@ -422,10 +422,10 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.mydevsolutions.checklist-jardinagem.RunnerTests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.flet.jardim-checklist-online-final.RunnerTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/checklist_jardinagem.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/checklist_jardinagem";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Jardim_Checklist_Online_Final.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Jardim_Checklist_Online_Final";
 			};
 			name = Profile;
 		};
@@ -553,8 +553,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.mydevsolutions.checklist-jardinagem;
-				PRODUCT_NAME = "checklist_jardinagem";
+				PRODUCT_BUNDLE_IDENTIFIER = com.flet.jardim-checklist-online-final;
+				PRODUCT_NAME = "Jardim_Checklist_Online_Final";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
@@ -579,8 +579,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.mydevsolutions.checklist-jardinagem;
-				PRODUCT_NAME = "checklist_jardinagem";
+				PRODUCT_BUNDLE_IDENTIFIER = com.flet.jardim-checklist-online-final;
+				PRODUCT_NAME = "Jardim_Checklist_Online_Final";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				VERSIONING_SYSTEM = "apple-generic";

@@ -1576,8 +1576,8 @@ def main(page: ft.Page):
     def abrir_dialogo_aprovar_solicitacao(sol: dict):
         local_obra = obter_local_obra_solicitacao(sol)
         campo_obs_analise = ft.TextField(
-            label="Observacao da analise (opcional)",
-            hint_text="Ex: Liberado para retirada sem ajuste adicional",
+            label="Observacao da analise ao aprovar (opcional)",
+            hint_text="Ex: Pedido conferido e liberado para retirada. Use este campo para orientar o jardineiro ou registrar algum ajuste.",
             multiline=True,
             min_lines=2,
             max_lines=4,
@@ -1632,7 +1632,7 @@ def main(page: ft.Page):
         local_obra = obter_local_obra_solicitacao(sol)
         campo_motivo_cancelamento = ft.TextField(
             label="Motivo do cancelamento",
-            hint_text="Explique para os outros usuarios por que a solicitacao foi cancelada",
+            hint_text="Explique por que o pedido nao foi aprovado e o que o jardineiro precisa corrigir ou refazer antes de solicitar novamente.",
             multiline=True,
             min_lines=2,
             max_lines=4,
@@ -1992,7 +1992,12 @@ def main(page: ft.Page):
 
         if not solicitacoes:
             solicitacoes_pendentes_list.controls.append(
-                ft.Container(content=ft.Text("Nenhuma solicitação pendente."), padding=12)
+                ft.Container(
+                    content=ft.Text(
+                        "Nenhuma solicitação pendente. Quando chegar um pedido novo, abra 'Detalhes' para revisar os itens e depois aprove ou cancele.",
+                    ),
+                    padding=12,
+                )
             )
             page.update()
             return
@@ -2058,7 +2063,11 @@ def main(page: ft.Page):
     solicitacoes_pendentes_view = criar_aba_rolavel(
         [
             ft.Text("Solicitações", size=22, weight="bold"),
-            ft.Text("Analise e aprove as solicitações dos jardineiros.", size=12, color=ft.Colors.GREY_700),
+            ft.Text(
+                "Use 'Detalhes' para revisar os itens. Depois aprove ou cancele o pedido e registre a orientacao no campo de texto da acao escolhida.",
+                size=12,
+                color=ft.Colors.GREY_700,
+            ),
             ft.Divider(),
             solicitacoes_pendentes_list,
         ],
@@ -3170,6 +3179,12 @@ def main(page: ft.Page):
         prefix_icon=ft.Icons.SEARCH,
         expand=True,
     )
+    filtro_nome_historico_solicitacoes = ft.TextField(
+        label="Buscar no historico de solicitacoes",
+        hint_text="Jardineiro, aprovador ou cancelador",
+        prefix_icon=ft.Icons.SEARCH,
+        expand=True,
+    )
     filtro_tipo_data_historico = ft.Dropdown(
         label="Tipo da data",
         value="dt_coleta",
@@ -3187,6 +3202,7 @@ def main(page: ft.Page):
         width=220,
     )
     historico_filtros_movimentos = ft.Column(spacing=12)
+    historico_filtros_solicitacoes = ft.Column(spacing=12, visible=False)
     historico_list = ft.Column(spacing=8)
 
     det_title = ft.Text("", size=18, weight="bold")
@@ -3796,6 +3812,29 @@ def main(page: ft.Page):
 
         return filtrados
 
+    def filtros_historico_solicitacoes_ativos() -> bool:
+        return bool(normalizar_filtro_texto(filtro_nome_historico_solicitacoes.value))
+
+    def aplicar_filtro_nome_historico_solicitacoes(solicitacoes: list[dict]) -> list[dict]:
+        nome_busca = normalizar_filtro_texto(filtro_nome_historico_solicitacoes.value)
+        if not nome_busca:
+            return solicitacoes
+
+        filtradas = []
+        for sol in solicitacoes:
+            texto_busca = " ".join(
+                [
+                    str(sol.get("jardineiro_nome") or ""),
+                    str(sol.get("aprovado_por_nome") or ""),
+                    str(sol.get("cancelado_por_nome") or ""),
+                    str(sol.get("supervisor_nome") or ""),
+                ]
+            ).lower()
+            if nome_busca in texto_busca:
+                filtradas.append(sol)
+
+        return filtradas
+
     def modo_historico_admin_solicitacoes() -> bool:
         return is_admin() and (historico_tipo_admin.value or "movimentos") == "solicitacoes"
 
@@ -3834,10 +3873,13 @@ def main(page: ft.Page):
             historico_solicitacoes_state["carregado"] = True
 
         solicitacoes = list(historico_solicitacoes_state["solicitacoes_servidor"] or [])
+        solicitacoes = aplicar_filtro_nome_historico_solicitacoes(solicitacoes)
         if not solicitacoes:
             mensagem = "Nenhum histórico de solicitação encontrado."
             if historico_solicitacoes_state["erro"]:
                 mensagem = historico_solicitacoes_state["erro"]
+            elif filtros_historico_solicitacoes_ativos():
+                mensagem = "Nenhuma solicitacao encontrada para o nome informado."
             historico_list.controls.append(
                 ft.Container(padding=12, content=ft.Text(mensagem, color=ft.Colors.GREY_700))
             )
@@ -3936,6 +3978,7 @@ def main(page: ft.Page):
 
     def limpar_filtros_historico(e=None):
         filtro_nome_historico.value = ""
+        filtro_nome_historico_solicitacoes.value = ""
         filtro_tipo_data_historico.value = "dt_coleta"
         filtro_data_historico.value = ""
         filtro_pendentes.value = False
@@ -3945,7 +3988,9 @@ def main(page: ft.Page):
         historico_list.controls.clear()
         carregar_config_historico_supervisor()
         atualizar_controle_historico_supervisor()
-        historico_filtros_movimentos.visible = not modo_historico_admin_solicitacoes()
+        em_historico_solicitacoes = modo_historico_admin_solicitacoes()
+        historico_filtros_movimentos.visible = not em_historico_solicitacoes
+        historico_filtros_solicitacoes.visible = em_historico_solicitacoes
 
         if not is_admin():
             if not supervisor_pode_ver_historico():
@@ -3961,9 +4006,9 @@ def main(page: ft.Page):
                 page.update()
                 return
 
-        if modo_historico_admin_solicitacoes():
+        if em_historico_solicitacoes:
             historico_info.value = (
-                "Aqui aparecem as solicitações já analisadas. Pendentes continuam na aba de solicitações."
+                "Aqui aparecem as solicitacoes ja analisadas. Use a busca por nome para localizar mais rapido. Pendentes continuam na aba de solicitacoes."
             )
             render_historico_solicitacoes_admin(recarregar=recarregar)
             return
@@ -4056,6 +4101,7 @@ def main(page: ft.Page):
     historico_supervisor_switch.on_change = on_toggle_historico_supervisor
     filtro_pendentes.on_change = lambda e: render_historico(recarregar=False)
     filtro_nome_historico.on_change = lambda e: render_historico(recarregar=False)
+    filtro_nome_historico_solicitacoes.on_change = lambda e: render_historico(recarregar=False)
     filtro_tipo_data_historico.on_change = lambda e: render_historico(recarregar=False)
     filtro_data_historico.on_change = on_change_filtro_data_historico
     historico_tipo_admin.on_change = lambda e: render_historico(recarregar=False)
@@ -4065,11 +4111,22 @@ def main(page: ft.Page):
         icon=ft.Icons.CLEAR_ALL,
         on_click=limpar_filtros_historico,
     )
+    btn_limpar_hist_solicitacoes = ft.TextButton(
+        "Limpar busca",
+        icon=ft.Icons.CLEAR_ALL,
+        on_click=limpar_filtros_historico,
+    )
     historico_filtros_movimentos.controls = [
         ft.Row([filtro_nome_historico]),
         ft.Row([filtro_tipo_data_historico, filtro_data_historico], spacing=12),
         ft.Row(
             [filtro_pendentes, btn_limpar_hist],
+            spacing=12,
+        ),
+    ]
+    historico_filtros_solicitacoes.controls = [
+        ft.Row(
+            [filtro_nome_historico_solicitacoes, btn_limpar_hist_solicitacoes],
             spacing=12,
         ),
     ]
@@ -4084,6 +4141,7 @@ def main(page: ft.Page):
                 visible=True,
             ),
             historico_filtros_movimentos,
+            historico_filtros_solicitacoes,
             ft.Divider(),
             historico_list,
         ],
@@ -4120,7 +4178,7 @@ def main(page: ft.Page):
             "",
             "1) Digite um usuário (ex: supervisor1)",
             "2) Digite uma senha (mín. 4 caracteres)",
-            "3) Escolha o tipo de acesso (SUPERVISOR ou ADMIN)",
+            "3) Escolha o tipo de acesso (SUPERVISOR, ADMIN ou JARDINEIRO)",
             "4) Clique em 'Criar usuário'",
             "5) Se alguém esquecer a senha, clique em 'Redefinir senha' e informe uma nova senha",
             "6) Para bloquear/liberar alguém, use o switch 'Ativo'",
@@ -4251,6 +4309,15 @@ def main(page: ft.Page):
             "6) Se nao houver internet nem cache salvo, parte do historico pode nao aparecer.",
         ],
     }
+    help_map["solicitacoes"] = [
+        "Solicitacoes para analisar",
+        "",
+        "1) Revise quem fez o pedido, local / obra e data da solicitacao.",
+        "2) Toque em 'Detalhes' para conferir os itens antes da decisao.",
+        "3) Use 'Aprovar' quando o pedido puder virar uma entrega/checklist.",
+        "4) Use 'Cancelar' quando o pedido nao puder seguir e informe o motivo.",
+        "5) Depois da analise, o pedido some desta aba e vai para o historico de solicitacoes.",
+    ]
     help_map["solicitacao"] = [
         "Solicitacao",
         "",
@@ -4266,29 +4333,56 @@ def main(page: ft.Page):
         "",
         "1) Aqui aparecem as solicitacoes feitas pelo jardineiro.",
         "2) Toque em um pedido para abrir os detalhes.",
-        "3) 'Convertida' significa que virou uma entrega/checklist.",
-        "4) 'Cancelada' mostra o motivo quando ele foi informado.",
-        "5) 'Observacao da analise' mostra ajustes feitos por admin ou supervisor.",
+        "",
+        "Status da solicitacao:",
+        "1) SOLICITADA: pedido enviado e aguardando analise.",
+        "2) CONVERTIDA: pedido aprovado e transformado em entrega/checklist.",
+        "3) CANCELADA: pedido recusado; veja o motivo quando ele foi informado.",
+        "4) EXPIRADA: o prazo do pedido terminou sem seguir adiante.",
+        "",
+        "Importante:",
+        "1) 'Observacao da analise' mostra ajustes feitos por admin ou supervisor.",
     ]
     help_map["historico"] = [
         "Historico",
         "",
-        "1) Use o campo 'Exibir' para alternar entre checklists concluidos e historico de solicitacoes.",
-        "2) Em 'Checklists concluidos', voce pode usar os filtros por nome, data e pendencia.",
-        "3) Em 'Historico de solicitacoes', aparecem apenas pedidos ja analisados.",
-        "4) Solicitacoes pendentes continuam na aba 'Solicitacoes'.",
-        "5) Toque em um item para abrir os detalhes.",
-        "6) O ADMIN pode liberar ou bloquear essa aba para supervisores no topo.",
+        "1) Aqui aparecem os checklists que ja foram encerrados.",
+        "2) Use os filtros por nome, data e pendencia para localizar mais rapido.",
+        "3) Toque em um item da lista para abrir os detalhes.",
+        "",
+        "Status do checklist finalizado:",
+        "1) OK: tudo foi devolvido corretamente e o checklist foi fechado sem pendencia.",
+        "2) PENDENTE: faltou ferramenta ou quantidade na devolucao.",
+        "3) REGULARIZADO: havia pendencia, mas ela foi corrigida depois.",
+        "4) PENDENTE_SYNC: o checklist foi finalizado offline e ainda espera sincronizacao.",
+        "",
+        "Importante:",
+        "1) So o ADMIN pode regularizar item faltando.",
+        "2) O ADMIN tambem pode liberar ou bloquear essa aba para supervisores no topo.",
     ]
     help_map["historico_solicitacoes_admin"] = [
         "Historico de solicitacoes",
         "",
         "1) Selecione 'Historico de solicitacoes' no campo 'Exibir'.",
-        "2) Aqui aparecem os pedidos ja convertidos, cancelados ou expirados.",
-        "3) Pedidos ainda pendentes continuam na aba 'Solicitacoes'.",
-        "4) Toque em um item para abrir local, itens e observacoes da analise.",
-        "5) Se a lista nao carregar, toque em 'Atualizar'.",
-        "6) Se aparecer aviso de backend desatualizado, publique ou reinicie o backend.",
+        "2) Use a busca por nome para localizar jardineiro, aprovador ou cancelador mais rapido.",
+        "3) Aqui aparecem os pedidos ja analisados.",
+        "",
+        "Status da solicitacao:",
+        "1) CONVERTIDA: o pedido foi aprovado e virou uma entrega/checklist.",
+        "2) CANCELADA: o pedido foi recusado; veja o motivo no detalhe.",
+        "3) EXPIRADA: o pedido perdeu o prazo e nao seguiu adiante.",
+        "4) SOLICITADA: enquanto ainda aguarda analise, fica na aba 'Solicitacoes'.",
+        "",
+        "Importante:",
+        "1) Toque em um item para abrir local, itens e observacoes da analise.",
+        "2) Se a lista nao carregar, toque em 'Atualizar'.",
+        "3) Se aparecer aviso de backend desatualizado, publique ou reinicie o backend.",
+    ]
+    help_sync_map["solicitacoes"] = [
+        "Offline / Sync:",
+        "1) A aprovacao ou cancelamento precisa internet para gravar no servidor.",
+        "2) Se a conexao falhar, toque em 'Sync' e confira a aba novamente.",
+        "3) Os pedidos ja analisados aparecem no historico depois que o backend confirma a mudanca.",
     ]
     help_sync_map["solicitacao"] = [
         "Offline / Sync:",

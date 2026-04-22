@@ -5,10 +5,10 @@
 // 'flutter create' template.
 
 // The application's bundle name on disk.
-PRODUCT_NAME = checklist_jardinagem
+PRODUCT_NAME = Jardim_Checklist_Online_Final
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = com.mydevsolutions.checklist-jardinagem
+PRODUCT_BUNDLE_IDENTIFIER = com.flet.jardim-checklist-online-final
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright (c) 2026 Your Company. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright (c) 2023 Your Company. All rights reserved.

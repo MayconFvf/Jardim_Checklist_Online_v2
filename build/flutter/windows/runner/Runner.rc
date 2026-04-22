@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "Your Company" "\0"
-            VALUE "FileDescription", "Checklist Jardinagem" "\0"
+            VALUE "FileDescription", "Jardim_Checklist_Online_Final" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "checklist_jardinagem" "\0"
-            VALUE "LegalCopyright", "Copyright (c) 2026 Your Company" "\0"
-            VALUE "OriginalFilename", "checklist_jardinagem.exe" "\0"
-            VALUE "ProductName", "Checklist Jardinagem" "\0"
+            VALUE "InternalName", "Jardim_Checklist_Online_Final" "\0"
+            VALUE "LegalCopyright", "Copyright (c) 2023 Your Company" "\0"
+            VALUE "OriginalFilename", "Jardim_Checklist_Online_Final.exe" "\0"
+            VALUE "ProductName", "Jardim_Checklist_Online_Final" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

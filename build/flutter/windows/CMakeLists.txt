@@ -1,10 +1,10 @@
 # Project-level configuration.
 cmake_minimum_required(VERSION 3.14)
-project(checklist_jardinagem LANGUAGES CXX)
+project(jardim_checklist_online_final LANGUAGES CXX)
 
 # The name of the application target. The on-disk name is set in
 # runner/CMakeLists.txt to keep Flutter tooling behavior intact.
-set(BINARY_NAME "checklist_jardinagem")
+set(BINARY_NAME "jardim_checklist_online_final")
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.

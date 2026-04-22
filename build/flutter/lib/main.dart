@@ -90,7 +90,7 @@ void main(List<String> args) async {
                     if (snapshot.hasData || snapshot.hasError) {
                       // error or premature finish
                       return MaterialApp(
-                        builder: (context, _) => ErrorScreen(
+                        home: ErrorScreen(
                             title: "Error running app",
                             text: snapshot.data ?? snapshot.error.toString()),
                       );
@@ -107,13 +107,12 @@ void main(List<String> args) async {
         } else if (snapshot.hasError) {
           // error
           return MaterialApp(
-              builder: (context, _) => ErrorScreen(
+              home: ErrorScreen(
                   title: "Error starting app",
                   text: snapshot.error.toString()));
         } else {
           // loading
-          return MaterialApp(
-              builder: (context, _) => showAppBootScreen ? const BootScreen() : const BlankScreen());
+          return MaterialApp(home: showAppBootScreen ? const BootScreen() : const BlankScreen());
         }
       }));
 }
