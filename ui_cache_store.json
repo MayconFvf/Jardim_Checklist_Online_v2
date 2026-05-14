@@ -1,6 +1,168 @@
 {
-  "ui_cache::ferramentas_ativas": [],
+  "ui_cache::ferramentas_ativas": [
+    {
+      "id": 9,
+      "nome": "Aparador de serca viva",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 2
+    },
+    {
+      "id": 14,
+      "nome": "Bomba eletrica de veneno",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 15,
+      "nome": "Bomba manual 1,5 L",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 18,
+      "nome": "Caneleiras",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 4
+    },
+    {
+      "id": 12,
+      "nome": "Carrinho Manual",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 11,
+      "nome": "Carrinho tracionado",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 4,
+      "nome": "Facão",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 19,
+      "nome": "Fita Metrica 30 MTS",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 2,
+      "nome": "Marreta",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 13,
+      "nome": "Motosserra",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 10,
+      "nome": "Multfuncional",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 16,
+      "nome": "Pá",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 17,
+      "nome": "Protetor Facial",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 5
+    },
+    {
+      "id": 6,
+      "nome": "Roçadeiras",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 7
+    },
+    {
+      "id": 1,
+      "nome": "Sacho de ponta",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 3
+    },
+    {
+      "id": 5,
+      "nome": "Serrote com extensor",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 8,
+      "nome": "Soprador costal",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 7,
+      "nome": "Soprador de mão",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 6
+    },
+    {
+      "id": 21,
+      "nome": "Tesoura Bico de papagaio",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 20,
+      "nome": "Tesoura de Grama",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 3,
+      "nome": "Tesourão",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 5
+    }
+  ],
   "ui_cache::usuarios_lista": [
+    {
+      "id": 2,
+      "username": "teste",
+      "role": "SUPERVISOR",
+      "ativo": 1,
+      "criado_em": "2026-04-22 15:57:42.104691+00"
+    },
+    {
+      "id": 3,
+      "username": "jard1",
+      "role": "JARDINEIRO",
+      "ativo": 1,
+      "criado_em": "2026-04-22 15:57:53.628128+00"
+    },
     {
       "id": 1,
       "username": "admin",
@@ -54,7 +216,7 @@
   ],
   "ui_cache::login_remember": true,
   "ui_cache::login_username": "admin",
-  "ui_cache::config_supervisor_pode_ver_historico": false,
+  "ui_cache::config_supervisor_pode_ver_historico": true,
   "ui_cache::itens_detalhado_23": [
     {
       "movimento_id": 23,
@@ -197,6 +359,155 @@
       "ferramenta_categoria": "Solo",
       "qtd_coletada": 1,
       "qtd_entregue": 0
+    }
+  ],
+  "ui_cache::ferramentas_todas": [
+    {
+      "id": 9,
+      "nome": "Aparador de serca viva",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 2
+    },
+    {
+      "id": 14,
+      "nome": "Bomba eletrica de veneno",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 15,
+      "nome": "Bomba manual 1,5 L",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 18,
+      "nome": "Caneleiras",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 4
+    },
+    {
+      "id": 12,
+      "nome": "Carrinho Manual",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 11,
+      "nome": "Carrinho tracionado",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 4,
+      "nome": "Facão",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 19,
+      "nome": "Fita Metrica 30 MTS",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 2,
+      "nome": "Marreta",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 13,
+      "nome": "Motosserra",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 10,
+      "nome": "Multfuncional",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 16,
+      "nome": "Pá",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 17,
+      "nome": "Protetor Facial",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 5
+    },
+    {
+      "id": 6,
+      "nome": "Roçadeiras",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 7
+    },
+    {
+      "id": 1,
+      "nome": "Sacho de ponta",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 3
+    },
+    {
+      "id": 5,
+      "nome": "Serrote com extensor",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 8,
+      "nome": "Soprador costal",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 7,
+      "nome": "Soprador de mão",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 6
+    },
+    {
+      "id": 21,
+      "nome": "Tesoura Bico de papagaio",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 20,
+      "nome": "Tesoura de Grama",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 1
+    },
+    {
+      "id": 3,
+      "nome": "Tesourão",
+      "categoria": null,
+      "ativo": 1,
+      "quantidade_total": 5
     }
   ]
 }

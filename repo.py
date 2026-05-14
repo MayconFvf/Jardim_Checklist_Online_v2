@@ -3,8 +3,30 @@ import os
 import time
 import requests
 from requests.adapters import HTTPAdapter
+from urllib.parse import urlsplit, urlunsplit
 
-API_BASE_URL = os.getenv("API_BASE_URL", "https://jardim-checklist-api.onrender.com").rstrip("/")
+OFFICIAL_API_BASE_URL = "https://apilocal.tail7f0a7e.ts.net"
+OFFICIAL_API_HOST = urlsplit(OFFICIAL_API_BASE_URL).hostname or ""
+
+
+def _normalize_api_url(url: str | None) -> str | None:
+    if not url:
+        return url
+
+    raw = str(url).strip()
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").strip().lower()
+    if not parsed.scheme or not host:
+        return raw
+
+    if parsed.scheme == "https" and host == OFFICIAL_API_HOST:
+        return raw
+
+    official = urlsplit(OFFICIAL_API_BASE_URL)
+    return urlunsplit((official.scheme, official.netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+API_BASE_URL = OFFICIAL_API_BASE_URL
 
 # Session reutilizÃ¡vel
 SESSION = requests.Session()
@@ -12,8 +34,8 @@ SESSION.trust_env = True
 SESSION.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=0))
 SESSION.mount("http://", HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=0))
 
-DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "25"))  # Render pode acordar frio e demorar na 1Âª resposta
-DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "1"))    # tentativas extras alÃ©m da 1Âª
+DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "25"))
+DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "1"))    # tentativas extras alem da 1a
 
 OFFLINE_SENTINEL = "OFFLINE_QUEUED"
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -107,7 +129,7 @@ def _queue_http_request(method: str, url: str, *, json=None, params=None, header
         {
             "kind": "http",
             "method": (method or "GET").upper(),
-            "url": url,
+            "url": _normalize_api_url(url),
             "json": json,
             "params": params,
             "headers": headers,
@@ -184,8 +206,10 @@ def _request_no_queue(method: str, url: str, *, json=None, params=None, headers=
 
 
 def _sync_http_item(item: dict):
+    current = dict(item)
     method = (item.get("method") or "GET").upper()
-    url = item.get("url")
+    url = _normalize_api_url(item.get("url"))
+    current["url"] = url
 
     if not url:
         return True, None
@@ -197,13 +221,13 @@ def _sync_http_item(item: dict):
         r = _request_no_queue(
             method,
             url,
-            json=item.get("json"),
-            params=item.get("params"),
-            headers=item.get("headers"),
-            timeout=int(item.get("timeout") or DEFAULT_TIMEOUT),
+            json=current.get("json"),
+            params=current.get("params"),
+            headers=current.get("headers"),
+            timeout=int(current.get("timeout") or DEFAULT_TIMEOUT),
         )
     except requests.RequestException:
-        return False, item
+        return False, current
 
     if 200 <= r.status_code < 300:
         return True, None
@@ -215,7 +239,7 @@ def _sync_http_item(item: dict):
         if "/usuarios" in url and ("duplicate" in detail or "unique" in detail or "jÃƒÂ¡ existe" in detail):
             return True, None
 
-    return False, item
+    return False, current
 
 
 def _find_open_movimento_id(jardineiro_nome: str):
