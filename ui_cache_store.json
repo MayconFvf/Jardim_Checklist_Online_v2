@@ -171,7 +171,14 @@
       "criado_em": "2026-04-22 15:37:02"
     }
   ],
-  "ui_cache::movimentos_abertos": [],
+  "ui_cache::movimentos_abertos": [
+    {
+      "id": 1,
+      "jardineiro_nome": "jard1",
+      "dt_coleta": "2026-05-18 18:14:54.018743+00",
+      "supervisor_nome": "admin"
+    }
+  ],
   "ui_cache::movimentos_finalizados_300": [],
   "ui_cache::itens_detalhado_21": [
     {

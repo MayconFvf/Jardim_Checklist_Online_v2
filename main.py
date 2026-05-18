@@ -47,6 +47,8 @@ import offline_queue as oq
 import repo  # pra registrar callback
 import json
 import os
+import threading
+import time
 from openpyxl import Workbook
 
 
@@ -835,6 +837,10 @@ def main(page: ft.Page):
             cache_set("login_username", "")
 
     def mostrar_login():
+        try:
+            parar_auto_refresh_solicitacoes()
+        except Exception:
+            pass
         repo.set_auth_context(None)
         carregar_preferencia_login()
         page.appbar = None
@@ -1594,22 +1600,101 @@ def main(page: ft.Page):
         label="Pesquisar ferramenta",
         hint_text="Digite o nome da ferramenta",
         prefix_icon=ft.Icons.SEARCH,
-        expand=True,
+        col=campo_tela_inteira,
     )
 
     solicitacao_qtd_map = {}
     solicitacao_ferramentas_list = ft.Column(spacing=8)
-    btn_enviar_solicitacao = ft.Button("Enviar solicitação", icon=ft.Icons.SEND)
+    solicitacao_item_info_col = {"xs": 12, "sm": 7}
+    solicitacao_item_qtd_col = {"xs": 12, "sm": 5}
+    solicitacao_acao_col = {"xs": 12, "sm": 4}
+    solicitacao_botao_fluxo_col = {"xs": 12, "sm": 6}
+    solicitacao_nav_destinations = []
+    solicitacao_nav_badges = []
+    btn_enviar_solicitacao = ft.Button(
+        "Enviar solicitação",
+        icon=ft.Icons.SEND,
+        style=estilo_botao_form,
+        col=solicitacao_botao_fluxo_col,
+    )
 
     historico_solicitacoes_list = ft.Column(spacing=8)
 
     solicitacoes_pendentes_list = ft.Column(spacing=8)
+    solicitacoes_pendentes_state = {"assinatura": None, "quantidade": 0}
+    solicitacoes_render_lock = threading.Lock()
+    auto_refresh_solicitacoes_state = {"ativo": False, "thread": None}
+    AUTO_REFRESH_SOLICITACOES_INTERVALO = 5
     solicitacao_fluxo_state = {"ativo": False}
+
+    def texto_badge_solicitacoes(qtd: int) -> str:
+        qtd = max(0, int(qtd or 0))
+        return "99+" if qtd > 99 else str(qtd)
+
+    def criar_icone_solicitacoes_menu():
+        badge_text = ft.Text(
+            "",
+            size=9,
+            color=ft.Colors.WHITE,
+            weight="bold",
+            text_align=ft.TextAlign.CENTER,
+        )
+        badge_box = ft.Container(
+            content=badge_text,
+            visible=False,
+            bgcolor=ft.Colors.RED_600,
+            border_radius=999,
+            height=16,
+            width=16,
+            alignment=ft.Alignment(0, 0),
+            right=-2,
+            top=-2,
+        )
+        solicitacao_nav_badges.append({"box": badge_box, "text": badge_text})
+
+        return ft.Stack(
+            [
+                ft.Icon(ft.Icons.ASSIGNMENT, size=26),
+                badge_box,
+            ],
+            width=34,
+            height=30,
+            alignment=ft.Alignment(0, 0),
+            clip_behavior=ft.ClipBehavior.NONE,
+        )
+
+    def atualizar_badge_solicitacoes_pendentes(qtd: int | None = None, atualizar: bool = False):
+        if usuario.get("role") not in ("ADMIN", "SUPERVISOR"):
+            qtd = 0
+        elif qtd is None:
+            try:
+                qtd = len(listar_solicitacoes("SOLICITADA", usuario))
+            except Exception:
+                qtd = int(solicitacoes_pendentes_state.get("quantidade") or 0)
+
+        qtd = max(0, int(qtd or 0))
+        solicitacoes_pendentes_state["quantidade"] = qtd
+        label = texto_badge_solicitacoes(qtd)
+
+        for badge in solicitacao_nav_badges:
+            badge["box"].visible = qtd > 0
+            badge["box"].width = 24 if qtd > 99 else 18 if qtd > 9 else 16
+            badge["text"].value = label if qtd > 0 else ""
+
+        if atualizar:
+            page.update()
+
     btn_iniciar_solicitacao = ft.ElevatedButton(
         "Iniciar solicitacao",
         icon=ft.Icons.PLAY_ARROW,
+        style=estilo_botao_form,
     )
-    btn_cancelar_solicitacao = ft.TextButton("Fechar", icon=ft.Icons.CLOSE)
+    btn_cancelar_solicitacao = ft.TextButton(
+        "Fechar",
+        icon=ft.Icons.CLOSE,
+        style=estilo_botao_form,
+        col=solicitacao_botao_fluxo_col,
+    )
     solicitacao_feedback_titulo = ft.Text("", weight="bold", size=16)
     solicitacao_feedback_subtitulo = ft.Text("", size=12, color=ft.Colors.GREY_700)
     solicitacao_feedback_box = ft.Container(
@@ -1702,6 +1787,28 @@ def main(page: ft.Page):
 
         return ""
 
+    def limite_disponivel_solicitacao(ferramenta: dict) -> int:
+        valor = ferramenta.get("quantidade_disponivel")
+        if valor is None:
+            valor = ferramenta.get("quantidade_total")
+        try:
+            return max(0, int(valor or 0))
+        except Exception:
+            return 0
+
+    def erro_estoque_solicitacao(ex: Exception) -> bool:
+        texto = str(ex or "").lower()
+        return (
+            "quantidade indispon" in texto
+            or "estoque suficiente" in texto
+            or "disponivel agora" in texto
+            or "disponível agora" in texto
+        )
+
+    def fechar_solicitacao_por_estoque(msg: str):
+        toast(msg, error=True)
+        encerrar_fluxo_solicitacao()
+
     def render_lista_ferramentas_solicitacao():
         solicitacao_ferramentas_list.controls.clear()
 
@@ -1734,12 +1841,21 @@ def main(page: ft.Page):
 
         for f in ferramentas:
             fid = int(f["id"])
-            qtd_atual = int(solicitacao_qtd_map.get(fid, 0))
+            limite_disponivel = limite_disponivel_solicitacao(f)
+            qtd_atual = min(int(solicitacao_qtd_map.get(fid, 0)), limite_disponivel)
+            solicitacao_qtd_map[fid] = qtd_atual
             qtd_txt = ft.Text(str(qtd_atual), width=30, text_align=ft.TextAlign.CENTER)
 
-            def make_plus(fid_local: int, txt: ft.Text):
+            def make_plus(fid_local: int, txt: ft.Text, limite_local: int, nome_local: str):
                 def _plus(e):
-                    solicitacao_qtd_map[fid_local] = int(solicitacao_qtd_map.get(fid_local, 0)) + 1
+                    atual = int(solicitacao_qtd_map.get(fid_local, 0))
+                    if atual >= limite_local:
+                        solicitacao_qtd_map[fid_local] = limite_local
+                        txt.value = str(limite_local)
+                        toast(f"Limite disponivel para '{nome_local}': {limite_local}.", error=True)
+                        page.update()
+                        return
+                    solicitacao_qtd_map[fid_local] = min(limite_local, atual + 1)
                     txt.value = str(solicitacao_qtd_map[fid_local])
                     page.update()
                 return _plus
@@ -1752,25 +1868,57 @@ def main(page: ft.Page):
                     page.update()
                 return _minus
 
-            subtitle = f"{f.get('categoria') or 'Sem categoria'} • Estoque total: {int(f.get('quantidade_total') or 0)}"
+            subtitle = (
+                f"{f.get('categoria') or 'Sem categoria'} - "
+                f"Disponivel: {limite_disponivel} - "
+                f"Estoque total: {int(f.get('quantidade_total') or 0)}"
+            )
 
             solicitacao_ferramentas_list.controls.append(
                 ft.Container(
-                    content=ft.Row(
+                    content=ft.ResponsiveRow(
                         [
                             ft.Column(
                                 [
-                                    ft.Text(f["nome"], weight="bold"),
-                                    ft.Text(subtitle, size=12, color=ft.Colors.GREY_600),
+                                    ft.Text(
+                                        f["nome"],
+                                        weight="bold",
+                                        max_lines=2,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        subtitle,
+                                        size=12,
+                                        color=ft.Colors.GREY_600,
+                                        max_lines=2,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
                                 ],
-                                expand=True,
+                                col=solicitacao_item_info_col,
                                 spacing=2,
                             ),
-                            ft.IconButton(icon=ft.Icons.REMOVE, on_click=make_minus(fid, qtd_txt)),
-                            qtd_txt,
-                            ft.IconButton(icon=ft.Icons.ADD, on_click=make_plus(fid, qtd_txt)),
+                            ft.Row(
+                                [
+                                    ft.IconButton(icon=ft.Icons.REMOVE, on_click=make_minus(fid, qtd_txt)),
+                                    qtd_txt,
+                                    ft.IconButton(
+                                        icon=ft.Icons.ADD,
+                                        on_click=make_plus(
+                                            fid,
+                                            qtd_txt,
+                                            limite_disponivel,
+                                            f.get("nome") or f"#{fid}",
+                                        ),
+                                    ),
+                                ],
+                                alignment=ft.MainAxisAlignment.END,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                spacing=4,
+                                col=solicitacao_item_qtd_col,
+                            ),
                         ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        spacing=8,
+                        run_spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     padding=12,
@@ -1794,6 +1942,27 @@ def main(page: ft.Page):
                 toast("Selecione ao menos 1 ferramenta.", error=True)
                 return
 
+            try:
+                ferramentas_atualizadas = listar_ferramentas_cached(ativas_only=True)
+                ferramentas_por_id = {
+                    int(f["id"]): f
+                    for f in ferramentas_atualizadas
+                    if f.get("id") is not None
+                }
+                for fid, qtd in itens.items():
+                    ferramenta = ferramentas_por_id.get(int(fid))
+                    if not ferramenta:
+                        continue
+                    limite = limite_disponivel_solicitacao(ferramenta)
+                    if int(qtd) > limite:
+                        nome = ferramenta.get("nome") or f"#{fid}"
+                        fechar_solicitacao_por_estoque(
+                            f"Estoque atualizado: '{nome}' tem {limite} disponivel agora. Abra uma nova solicitacao."
+                        )
+                        return
+            except Exception:
+                pass
+
             local_obra = (solicitacao_obs_obra.value or "").strip()
             if not local_obra:
                 toast("Informe o local / obra de destino.", error=True)
@@ -1810,6 +1979,11 @@ def main(page: ft.Page):
             page.update()
 
         except Exception as ex:
+            if erro_estoque_solicitacao(ex):
+                fechar_solicitacao_por_estoque(
+                    f"Erro ao enviar solicitacao: {ex}. Abra uma nova solicitacao para ver o estoque atualizado."
+                )
+                return
             toast(f"Erro ao enviar solicitação: {ex}", error=True)
 
     def abrir_dialogo_aprovar_solicitacao(sol: dict):
@@ -2181,12 +2355,14 @@ def main(page: ft.Page):
     btn_cancelar_solicitacao.on_click = lambda e: encerrar_fluxo_solicitacao()
     solicitacao_editor.controls = [
         solicitacao_obs_obra,
-        solicitacao_busca,
+        ft.ResponsiveRow([solicitacao_busca], spacing=8, run_spacing=8),
         ft.Text("Ferramentas para solicitar", weight="bold"),
         solicitacao_ferramentas_list,
-        ft.Row(
+        ft.ResponsiveRow(
             [btn_cancelar_solicitacao, btn_enviar_solicitacao],
-            alignment=ft.MainAxisAlignment.END,
+            spacing=8,
+            run_spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
     ]
     atualizar_visibilidade_fluxo_solicitacao()
@@ -2198,6 +2374,7 @@ def main(page: ft.Page):
                 "Inicie a solicitação, escolha as ferramentas e conclua. Depois disso a tela fecha sozinha para confirmar que o pedido foi enviado.",
                 size=12,
                 color=ft.Colors.GREY_700,
+                max_lines=3,
             ),
             ft.Divider(),
             btn_iniciar_solicitacao,
@@ -2217,11 +2394,95 @@ def main(page: ft.Page):
 
     btn_enviar_solicitacao.on_click = on_enviar_solicitacao
 
+    def assinatura_solicitacoes_pendentes(solicitacoes: list[dict]) -> tuple:
+        return tuple(
+            (
+                int(sol.get("id") or 0),
+                str(sol.get("status") or ""),
+                str(sol.get("jardineiro_nome") or ""),
+                str(sol.get("local_obra") or ""),
+                str(sol.get("observacao") or ""),
+                str(sol.get("dt_solicitacao") or ""),
+                str(sol.get("dt_expiracao") or ""),
+            )
+            for sol in (solicitacoes or [])
+        )
+
+    def existe_dialogo_aberto() -> bool:
+        try:
+            return any(bool(getattr(ctrl, "open", False)) for ctrl in page.overlay)
+        except Exception:
+            return False
+
+    def aba_solicitacoes_ativa() -> bool:
+        try:
+            return (
+                aba_atual.get("key") == "solicitacoes"
+                and usuario.get("role") in ("ADMIN", "SUPERVISOR")
+            )
+        except Exception:
+            return False
+
+    def atualizar_solicitacoes_pendentes_se_mudou():
+        if usuario.get("role") not in ("ADMIN", "SUPERVISOR") or existe_dialogo_aberto():
+            return
+
+        if not solicitacoes_render_lock.acquire(blocking=False):
+            return
+
+        try:
+            solicitacoes = listar_solicitacoes("SOLICITADA", usuario)
+            atualizar_badge_solicitacoes_pendentes(len(solicitacoes), atualizar=True)
+            assinatura = assinatura_solicitacoes_pendentes(solicitacoes)
+            if not aba_solicitacoes_ativa():
+                solicitacoes_pendentes_state["assinatura"] = assinatura
+                return
+            if assinatura == solicitacoes_pendentes_state.get("assinatura"):
+                return
+            if not aba_solicitacoes_ativa() or existe_dialogo_aberto():
+                return
+            render_solicitacoes_pendentes()
+        except Exception as ex:
+            print(f"Auto-refresh solicitacoes falhou: {ex}")
+        finally:
+            solicitacoes_render_lock.release()
+
+    def loop_auto_refresh_solicitacoes():
+        while auto_refresh_solicitacoes_state.get("ativo"):
+            time.sleep(AUTO_REFRESH_SOLICITACOES_INTERVALO)
+            atualizar_solicitacoes_pendentes_se_mudou()
+
+    def iniciar_auto_refresh_solicitacoes():
+        if usuario.get("role") not in ("ADMIN", "SUPERVISOR"):
+            return
+        auto_refresh_solicitacoes_state["ativo"] = True
+        thread = auto_refresh_solicitacoes_state.get("thread")
+        if thread and thread.is_alive():
+            return
+        thread = threading.Thread(
+            target=loop_auto_refresh_solicitacoes,
+            name="solicitacoes-auto-refresh",
+            daemon=True,
+        )
+        auto_refresh_solicitacoes_state["thread"] = thread
+        thread.start()
+
+    def parar_auto_refresh_solicitacoes():
+        auto_refresh_solicitacoes_state["ativo"] = False
+
+    def sincronizar_auto_refresh_solicitacoes():
+        if usuario.get("role") in ("ADMIN", "SUPERVISOR"):
+            iniciar_auto_refresh_solicitacoes()
+        else:
+            parar_auto_refresh_solicitacoes()
+
     def render_solicitacoes_pendentes():
         solicitacoes_pendentes_list.controls.clear()
 
         try:
             solicitacoes = listar_solicitacoes("SOLICITADA", usuario)
+            solicitacoes_pendentes_state["assinatura"] = assinatura_solicitacoes_pendentes(solicitacoes)
+            atualizar_badge_solicitacoes_pendentes(len(solicitacoes), atualizar=False)
         except Exception as ex:
             solicitacoes_pendentes_list.controls.append(
                 ft.Container(content=ft.Text(f"Erro ao carregar solicitações: {ex}"), padding=12)
@@ -2261,10 +2522,33 @@ def main(page: ft.Page):
                 return _cancelar
 
             card_controls = [
-                ft.Text(f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}", weight="bold"),
-                ft.Text(f"Local / obra: {local_obra or '-'}", size=12, color=ft.Colors.GREY_600),
-                ft.Text(f"Solicitada em: {formatar_data_br(sol.get('dt_solicitacao'))}", size=12, color=ft.Colors.GREY_600),
-                ft.Text(f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}", size=12, color=ft.Colors.GREY_600),
+                ft.Text(
+                    f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}",
+                    weight="bold",
+                    max_lines=2,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                ft.Text(
+                    f"Local / obra: {local_obra or '-'}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                    max_lines=2,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                ft.Text(
+                    f"Solicitada em: {formatar_data_br(sol.get('dt_solicitacao'))}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                ft.Text(
+                    f"Expira em: {formatar_data_br(sol.get('dt_expiracao'))}",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
             ]
             if observacao_analise:
                 card_controls.append(
@@ -2272,19 +2556,38 @@ def main(page: ft.Page):
                         f"Observação da análise: {observacao_analise}",
                         size=12,
                         color=ft.Colors.GREY_600,
+                        max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS,
                     )
                 )
             card_controls.append(
-                ft.Row(
+                ft.ResponsiveRow(
                     [
                         ft.Button(
                             "Detalhes",
                             icon=ft.Icons.VISIBILITY,
                             on_click=lambda e, sol_local=sol: abrir_detalhe_solicitacao(sol_local, modo_admin=True),
+                            style=estilo_botao_form,
+                            col=solicitacao_acao_col,
                         ),
-                        ft.Button("Aprovar", icon=ft.Icons.CHECK, on_click=make_aprovar(sol)),
-                        ft.Button("Cancelar", icon=ft.Icons.CLOSE, on_click=make_cancelar(sol)),
-                    ]
+                        ft.Button(
+                            "Aprovar",
+                            icon=ft.Icons.CHECK,
+                            on_click=make_aprovar(sol),
+                            style=estilo_botao_form,
+                            col=solicitacao_acao_col,
+                        ),
+                        ft.Button(
+                            "Cancelar",
+                            icon=ft.Icons.CLOSE,
+                            on_click=make_cancelar(sol),
+                            style=estilo_botao_form,
+                            col=solicitacao_acao_col,
+                        ),
+                    ],
+                    spacing=8,
+                    run_spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 )
             )
 
@@ -2301,11 +2604,12 @@ def main(page: ft.Page):
 
     solicitacoes_pendentes_view = criar_aba_rolavel(
         [
-            ft.Text("Solicitações", size=22, weight="bold"),
+            ft.Text("Solicitações", size=22, weight="bold", max_lines=1),
             ft.Text(
                 "Use 'Detalhes' para revisar os itens. Depois aprove ou cancele o pedido e registre a orientacao no campo de texto da acao escolhida.",
                 size=12,
                 color=ft.Colors.GREY_700,
+                max_lines=4,
             ),
             ft.Divider(),
             solicitacoes_pendentes_list,
@@ -4814,6 +5118,7 @@ def main(page: ft.Page):
     # Montar app após login (ADMIN vs SUPERVISOR)
     # ============================================================
     def montar_app_pos_login():
+        parar_auto_refresh_solicitacoes()
         page.controls.clear()
         carregar_config_historico_supervisor()
         atualizar_controle_historico_supervisor()
@@ -4879,6 +5184,16 @@ def main(page: ft.Page):
         page.add(content)
 
         Destination = getattr(ft, "NavigationBarDestination", None) or getattr(ft, "NavigationDestination")
+        solicitacao_nav_destinations.clear()
+        solicitacao_nav_badges.clear()
+
+        def destino_solicitacoes_menu():
+            destino = Destination(
+                icon=criar_icone_solicitacoes_menu(),
+                label="Solic.",
+            )
+            solicitacao_nav_destinations.append(destino)
+            return destino
 
         def go_admin(i: int):
             try:
@@ -4907,6 +5222,7 @@ def main(page: ft.Page):
                     aba_atual["key"] = "historico"
                     main_content.content = historico_view
                     render_historico()
+                sincronizar_auto_refresh_solicitacoes()
                 page.update()
             except Exception as ex:
                 print(f"Erro ao abrir aba admin {i}: {ex}")
@@ -4941,6 +5257,7 @@ def main(page: ft.Page):
                     aba_atual["key"] = "historico"
                     main_content.content = historico_view
                     render_historico()
+                sincronizar_auto_refresh_solicitacoes()
                 page.update()
             except Exception as ex:
                 print(f"Erro ao abrir aba supervisor {i}: {ex}")
@@ -4960,6 +5277,7 @@ def main(page: ft.Page):
                     aba_atual["key"] = "historico_solicitacoes"
                     main_content.content = historico_solicitacoes_view
                     render_historico_solicitacoes()
+                sincronizar_auto_refresh_solicitacoes()
                 page.update()
             except Exception as ex:
                 print(f"Erro ao abrir aba jardineiro {i}: {ex}")
@@ -4971,7 +5289,7 @@ def main(page: ft.Page):
                 destinations=[
                     Destination(icon=ft.Icons.HANDYMAN, label="Ferr."),
                     Destination(icon=ft.Icons.PEOPLE, label="Usu."),
-                    Destination(icon=ft.Icons.ASSIGNMENT, label="Solic."),
+                    destino_solicitacoes_menu(),
                     Destination(icon=ft.Icons.LOGOUT, label="Entr."),
                     Destination(icon=ft.Icons.LOGIN, label="Col."),
                     Destination(icon=ft.Icons.HISTORY, label="Hist."),
@@ -4980,11 +5298,12 @@ def main(page: ft.Page):
                 on_change=lambda e: go_admin(e.control.selected_index),
             )
             page.add(nav)
+            atualizar_badge_solicitacoes_pendentes(atualizar=False)
             go_admin(0)
 
         elif usuario.get("role") == "SUPERVISOR":
             destinos_supervisor = [
-                Destination(icon=ft.Icons.ASSIGNMENT, label="Solic."),
+                destino_solicitacoes_menu(),
                 Destination(icon=ft.Icons.LOGOUT, label="Entr."),
                 Destination(icon=ft.Icons.LOGIN, label="Col."),
             ]
@@ -5001,6 +5320,7 @@ def main(page: ft.Page):
                 on_change=lambda e: go_supervisor(e.control.selected_index),
             )
             page.add(nav)
+            atualizar_badge_solicitacoes_pendentes(atualizar=False)
             go_supervisor(0)
 
         else:

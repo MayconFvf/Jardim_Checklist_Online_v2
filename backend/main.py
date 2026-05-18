@@ -481,6 +481,146 @@ def calcular_qtd_reservada_solicitacoes(ferramenta_id: int, ignorar_solicitacao_
         return int(row.get("reservado") or 0)
 
 
+def _normalizar_ferramenta_ids(ferramenta_ids) -> list[int]:
+    ids: set[int] = set()
+    for fid in ferramenta_ids or []:
+        try:
+            fid_int = int(fid)
+        except Exception:
+            continue
+        if fid_int > 0:
+            ids.add(fid_int)
+    return sorted(ids)
+
+
+def _lock_ferramentas_por_id(cur, ferramenta_ids) -> dict[int, dict]:
+    ferramentas: dict[int, dict] = {}
+    for fid in _normalizar_ferramenta_ids(ferramenta_ids):
+        cur.execute(
+            """
+            SELECT id, nome, categoria, ativo, quantidade_total
+            FROM ferramentas
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (fid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Ferramenta {fid} nao encontrada.")
+        ferramentas[int(row["id"])] = row
+    return ferramentas
+
+
+def _calcular_qtd_em_aberto_tx(cur, ferramenta_id: int, ignorar_movimento_id: int | None = None) -> int:
+    if ignorar_movimento_id is None:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(mi.qtd_coletada - mi.qtd_entregue), 0) AS em_aberto
+            FROM movimentos_itens mi
+            JOIN movimentos m ON m.id = mi.movimento_id
+            WHERE mi.ferramenta_id=%s
+              AND m.status='ABERTO'
+            """,
+            (ferramenta_id,),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(mi.qtd_coletada - mi.qtd_entregue), 0) AS em_aberto
+            FROM movimentos_itens mi
+            JOIN movimentos m ON m.id = mi.movimento_id
+            WHERE mi.ferramenta_id=%s
+              AND m.status='ABERTO'
+              AND m.id <> %s
+            """,
+            (ferramenta_id, ignorar_movimento_id),
+        )
+    row = cur.fetchone() or {}
+    return int(row.get("em_aberto") or 0)
+
+
+def _calcular_qtd_reservada_solicitacoes_tx(
+    cur,
+    ferramenta_id: int,
+    ignorar_solicitacao_id: int | None = None,
+) -> int:
+    if ignorar_solicitacao_id is None:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(si.qtd_solicitada), 0) AS reservado
+            FROM solicitacoes_itens si
+            JOIN solicitacoes s ON s.id = si.solicitacao_id
+            WHERE si.ferramenta_id=%s
+              AND s.status='SOLICITADA'
+            """,
+            (ferramenta_id,),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(si.qtd_solicitada), 0) AS reservado
+            FROM solicitacoes_itens si
+            JOIN solicitacoes s ON s.id = si.solicitacao_id
+            WHERE si.ferramenta_id=%s
+              AND s.status='SOLICITADA'
+              AND s.id<>%s
+            """,
+            (ferramenta_id, ignorar_solicitacao_id),
+        )
+    row = cur.fetchone() or {}
+    return int(row.get("reservado") or 0)
+
+
+def _calcular_qtd_disponivel_total_tx(
+    cur,
+    ferramenta: dict,
+    ignorar_movimento_id: int | None = None,
+    ignorar_solicitacao_id: int | None = None,
+) -> int:
+    ferramenta_id = int(ferramenta["id"])
+    total = int(ferramenta.get("quantidade_total") or 0)
+    em_aberto = _calcular_qtd_em_aberto_tx(
+        cur,
+        ferramenta_id,
+        ignorar_movimento_id=ignorar_movimento_id,
+    )
+    reservado = _calcular_qtd_reservada_solicitacoes_tx(
+        cur,
+        ferramenta_id,
+        ignorar_solicitacao_id=ignorar_solicitacao_id,
+    )
+    return max(0, total - em_aberto - reservado)
+
+
+def _jardineiro_tem_pendencia_aberta_tx(cur, jardineiro_nome: str) -> bool:
+    cur.execute(
+        """
+        SELECT 1
+        FROM movimentos
+        WHERE status='ABERTO'
+          AND jardineiro_nome=%s
+        LIMIT 1
+        """,
+        (jardineiro_nome,),
+    )
+    if cur.fetchone():
+        return True
+
+    cur.execute(
+        """
+        SELECT 1
+        FROM solicitacoes
+        WHERE jardineiro_nome=%s
+          AND status IN ('SOLICITADA', 'APROVADA')
+        LIMIT 1
+        """,
+        (jardineiro_nome,),
+    )
+    return bool(cur.fetchone())
+
+
 def calcular_qtd_disponivel_total(ferramenta_id: int, ignorar_movimento_id: int | None = None, ignorar_solicitacao_id: int | None = None) -> int:
     ferr = obter_ferramenta_por_id(ferramenta_id)
     if not ferr:
@@ -568,6 +708,8 @@ def login(data: LoginIn):
 # =========================
 @app.get("/ferramentas")
 def get_ferramentas(ativas_only: bool = True):
+    expirar_solicitacoes_vencidas()
+
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         if ativas_only:
@@ -576,7 +718,15 @@ def get_ferramentas(ativas_only: bool = True):
             )
         else:
             cur.execute("SELECT id, nome, categoria, ativo, quantidade_total FROM ferramentas ORDER BY nome")
-        return cur.fetchall()
+        ferramentas = [dict(row) for row in (cur.fetchall() or [])]
+
+        for ferramenta in ferramentas:
+            ferramenta["quantidade_disponivel"] = _calcular_qtd_disponivel_total_tx(
+                cur,
+                ferramenta,
+            )
+
+        return ferramentas
 
 
 @app.post("/ferramentas")
@@ -646,7 +796,21 @@ def atualizar_quantidade_ferr(
         )
 
     with get_conn() as conn:
-        cur = conn.cursor()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        _lock_ferramentas_por_id(cur, [fid])
+
+        em_aberto = _calcular_qtd_em_aberto_tx(cur, fid)
+        reservado = _calcular_qtd_reservada_solicitacoes_tx(cur, fid)
+        minimo_necessario = em_aberto + reservado
+        if quantidade_total < minimo_necessario:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Quantidade total nao pode ser menor que a quantidade em uso ou reservada "
+                    f"({minimo_necessario})."
+                ),
+            )
+
         cur.execute(
             "UPDATE ferramentas SET quantidade_total=%s WHERE id=%s",
             (quantidade_total, fid),
@@ -900,7 +1064,44 @@ def criar_solicitacao(
     local_obra = ((data.local_obra or data.observacao or "").strip() or None)
 
     with get_conn() as conn:
-        cur = conn.cursor()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT id, username, ativo
+            FROM usuarios
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (user["id"],),
+        )
+        jard = cur.fetchone()
+        if not jard:
+            raise HTTPException(status_code=404, detail="Jardineiro nao encontrado.")
+        if int(jard.get("ativo") or 0) != 1:
+            raise HTTPException(status_code=403, detail="Usuario desativado.")
+
+        jardineiro_nome = jard["username"]
+        if _jardineiro_tem_pendencia_aberta_tx(cur, jardineiro_nome):
+            raise HTTPException(
+                status_code=400,
+                detail="Voce ja possui solicitacao ou movimento em aberto."
+            )
+
+        ferramentas_tx = _lock_ferramentas_por_id(
+            cur,
+            [ferramenta_id for ferramenta_id, _q in itens_normalizados],
+        )
+        for ferramenta_id, q in itens_normalizados:
+            ferr = ferramentas_tx[int(ferramenta_id)]
+            disponivel = _calcular_qtd_disponivel_total_tx(cur, ferr)
+            if int(q) > disponivel:
+                nome = ferr["nome"] if ferr else f"ID {ferramenta_id}"
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Quantidade indisponivel para '{nome}'. Disponivel agora: {disponivel}."
+                )
+
         cur.execute(
             """
             INSERT INTO solicitacoes (
@@ -913,7 +1114,7 @@ def criar_solicitacao(
             (user["id"], jardineiro_nome, local_obra),
         )
         row = cur.fetchone()
-        solicitacao_id = int(row[0])
+        solicitacao_id = int(row["id"])
 
         for ferramenta_id, q in itens_normalizados:
             cur.execute(
@@ -1099,6 +1300,7 @@ def cancelar_solicitacao(
                 dt_cancelamento=NOW(),
                 motivo_cancelamento=%s
             WHERE id=%s
+              AND status='SOLICITADA'
             """,
             (
                 user["id"],
@@ -1107,6 +1309,8 @@ def cancelar_solicitacao(
                 solicitacao_id,
             ),
         )
+        if cur2.rowcount == 0:
+            raise HTTPException(status_code=400, detail="Essa solicitacao nao esta mais pendente.")
         conn.commit()
 
     return {"ok": True}
@@ -1276,7 +1480,73 @@ def aprovar_solicitacao(
             )
 
     with get_conn() as conn:
-        cur2 = conn.cursor()
+        cur2 = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur2.execute(
+            "SELECT * FROM solicitacoes WHERE id=%s LIMIT 1 FOR UPDATE",
+            (solicitacao_id,),
+        )
+        sol = cur2.fetchone()
+        if not sol:
+            raise HTTPException(status_code=404, detail="Solicitacao nao encontrada.")
+        if sol["status"] != "SOLICITADA":
+            raise HTTPException(status_code=400, detail="Essa solicitacao nao esta mais pendente.")
+
+        cur2.execute(
+            """
+            SELECT id
+            FROM usuarios
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (int(sol["jardineiro_id"]),),
+        )
+
+        cur2.execute(
+            """
+            SELECT 1
+            FROM movimentos
+            WHERE status='ABERTO' AND jardineiro_nome=%s
+            LIMIT 1
+            """,
+            (sol["jardineiro_nome"],),
+        )
+        if cur2.fetchone():
+            raise HTTPException(status_code=400, detail="Esse jardineiro ja possui movimento aberto.")
+
+        cur2.execute(
+            """
+            SELECT ferramenta_id, qtd_solicitada
+            FROM solicitacoes_itens
+            WHERE solicitacao_id=%s
+            ORDER BY ferramenta_id
+            """,
+            (solicitacao_id,),
+        )
+        itens = cur2.fetchall() or []
+        if not itens:
+            raise HTTPException(status_code=400, detail="Solicitacao sem itens.")
+
+        ferramentas_tx = _lock_ferramentas_por_id(
+            cur2,
+            [int(it["ferramenta_id"]) for it in itens],
+        )
+        for it in itens:
+            fid = int(it["ferramenta_id"])
+            qtd = int(it["qtd_solicitada"] or 0)
+            ferr = ferramentas_tx[fid]
+            disponivel = _calcular_qtd_disponivel_total_tx(
+                cur2,
+                ferr,
+                ignorar_solicitacao_id=solicitacao_id,
+            )
+            if qtd > disponivel:
+                nome = ferr["nome"] if ferr else f"ID {fid}"
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Nao ha estoque suficiente para aprovar '{nome}'. Disponivel agora: {disponivel}."
+                )
 
         cur2.execute(
             """
@@ -1293,7 +1563,7 @@ def aprovar_solicitacao(
             ),
         )
         row = cur2.fetchone()
-        movimento_id = int(row[0])
+        movimento_id = int(row["id"])
 
         for it in itens:
             cur2.execute(
@@ -1534,7 +1804,54 @@ def definir_item_coletado(
         )
 
     with get_conn() as conn:
-        cur = conn.cursor()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        cur.execute(
+            """
+            SELECT id, status, jardineiro_nome
+            FROM movimentos
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (movimento_id,),
+        )
+        mov = cur.fetchone()
+        if not mov:
+            raise HTTPException(status_code=404, detail="Movimento nao encontrado.")
+        if mov["status"] != "ABERTO":
+            raise HTTPException(status_code=400, detail="Esse movimento nao esta mais aberto.")
+
+        ferramentas_tx = _lock_ferramentas_por_id(cur, [ferramenta_id])
+
+        cur.execute(
+            """
+            SELECT qtd_coletada
+            FROM movimentos_itens
+            WHERE movimento_id=%s AND ferramenta_id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (movimento_id, ferramenta_id),
+        )
+        item_atual = cur.fetchone()
+        qtd_atual_nesse_movimento = int((item_atual or {}).get("qtd_coletada") or 0)
+
+        ferr = ferramentas_tx[int(ferramenta_id)]
+        disponivel_global = _calcular_qtd_disponivel_total_tx(
+            cur,
+            ferr,
+            ignorar_movimento_id=movimento_id,
+        )
+        limite_real = disponivel_global + qtd_atual_nesse_movimento
+
+        if qtd > limite_real:
+            nome_ferr = ferr["nome"] if ferr else f"ID {ferramenta_id}"
+            raise HTTPException(
+                status_code=400,
+                detail=f"Quantidade indisponivel para '{nome_ferr}'. Disponivel agora: {limite_real}."
+            )
+
         cur.execute(
             """
             INSERT INTO movimentos_itens (movimento_id, ferramenta_id, qtd_coletada, qtd_entregue, status_item)
@@ -1614,7 +1931,7 @@ def salvar_entregas_do_movimento(
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
 
-        cur.execute("SELECT id, status FROM movimentos WHERE id=%s LIMIT 1", (movimento_id,))
+        cur.execute("SELECT id, status FROM movimentos WHERE id=%s LIMIT 1 FOR UPDATE", (movimento_id,))
         mov = cur.fetchone()
         if not mov:
             raise HTTPException(status_code=404, detail="Movimento não encontrado.")
@@ -1631,6 +1948,7 @@ def salvar_entregas_do_movimento(
                 FROM movimentos_itens
                 WHERE movimento_id=%s AND ferramenta_id=%s
                 LIMIT 1
+                FOR UPDATE
             """, (movimento_id, int(fid)))
             row = cur.fetchone()
 
@@ -1712,7 +2030,50 @@ def finalizar_movimento(
     status = "OK" if len(faltando) == 0 else "PENDENTE"
 
     with get_conn() as conn:
-        cur2 = conn.cursor()
+        cur2 = conn.cursor(cursor_factory=RealDictCursor)
+        cur2.execute(
+            """
+            SELECT id, jardineiro_nome, status
+            FROM movimentos
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (movimento_id,),
+        )
+        mov = cur2.fetchone()
+
+        if not mov:
+            raise HTTPException(status_code=404, detail="Movimento nao encontrado.")
+        if mov["status"] != "ABERTO":
+            raise HTTPException(status_code=400, detail="Esse movimento nao esta aberto.")
+
+        cur2.execute(
+            """
+            SELECT mi.ferramenta_id, mi.qtd_coletada, mi.qtd_entregue, f.nome AS ferramenta_nome
+            FROM movimentos_itens mi
+            JOIN ferramentas f ON f.id = mi.ferramenta_id
+            WHERE mi.movimento_id=%s
+            """,
+            (movimento_id,),
+        )
+        itens = cur2.fetchall() or []
+
+        faltando = []
+        for it in itens:
+            qc = int(it["qtd_coletada"] or 0)
+            qe = int(it["qtd_entregue"] or 0)
+            if qe < qc:
+                faltando.append(it)
+
+        if faltando and not justificativa_falta:
+            raise HTTPException(
+                status_code=400,
+                detail="Quando houver ferramenta faltando, a justificativa e obrigatoria."
+            )
+
+        status = "OK" if len(faltando) == 0 else "PENDENTE"
+
         cur2.execute(
             """
             UPDATE movimentos
