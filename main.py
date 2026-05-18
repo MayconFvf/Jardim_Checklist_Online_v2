@@ -3,6 +3,7 @@ from repo import (
     # Ferramentas
     listar_ferramentas,
     criar_ferramenta,
+    atualizar_quantidade_ferramenta,
     desativar_ferramenta,
     ativar_ferramenta,
     # Movimentos
@@ -664,7 +665,7 @@ def main(page: ft.Page):
     excel_path = ft.TextField(
         label="Importar ferramentas por Excel (.xlsx)",
         hint_text=r"Ex: C:\Users\SeuNome\Desktop\ferramentas.xlsx",
-        expand=True,
+        col={"xs": 12},
     )
 
     excel_hint = ft.Text(
@@ -932,10 +933,115 @@ def main(page: ft.Page):
     # ============================================================
     ferramentas_list = ft.Column(spacing=8)
 
-    nome_ferr = ft.TextField(label="Nome da ferramenta", hint_text="Ex: Tesoura de poda", expand=True)
-    cat_ferr = ft.TextField(label="Categoria (opcional)", hint_text="Ex: Corte, EPI, Limpeza", expand=True)
-    qtd_total_ferr = ft.TextField(label="Quantidade total", hint_text="Ex: 2", width=180, keyboard_type=ft.KeyboardType.NUMBER, value="1")
+    campo_tela_inteira = {"xs": 12}
+    campo_largo = {"xs": 12, "sm": 7, "md": 8}
+    campo_curto = {"xs": 12, "sm": 5, "md": 2}
+    botao_form = {"xs": 12, "sm": 12, "md": 2}
+    botao_importacao = {"xs": 12, "sm": 6}
+    ferramenta_card_info_col = {"xs": 7, "sm": 8}
+    ferramenta_card_acoes_col = {"xs": 5, "sm": 4}
+    estilo_botao_form = ft.ButtonStyle(
+        padding=ft.Padding.symmetric(horizontal=12, vertical=12),
+    )
+
+    nome_ferr = ft.TextField(
+        label="Nome da ferramenta",
+        hint_text="Ex: Tesoura de poda",
+        col=campo_tela_inteira,
+    )
+    cat_ferr = ft.TextField(
+        label="Categoria (opcional)",
+        hint_text="Ex: Corte, EPI, Limpeza",
+        col=campo_largo,
+    )
+    qtd_total_ferr = ft.TextField(
+        label="Quantidade total",
+        hint_text="Ex: 2",
+        keyboard_type=ft.KeyboardType.NUMBER,
+        value="1",
+        col=campo_curto,
+    )
     show_inativas = ft.Switch(label="Mostrar inativas", value=False)
+    editar_qtd_ferr_state = {"id": None, "nome": ""}
+    editar_qtd_ferr_nome = ft.Text("", size=12, color=ft.Colors.GREY_700)
+    editar_qtd_ferr_input = ft.TextField(
+        label="Quantidade total",
+        hint_text="Ex: 2",
+        keyboard_type=ft.KeyboardType.NUMBER,
+        autofocus=True,
+    )
+
+    def fechar_editar_qtd_ferramenta(e=None):
+        dlg_editar_qtd_ferr.open = False
+        editar_qtd_ferr_state["id"] = None
+        editar_qtd_ferr_state["nome"] = ""
+        editar_qtd_ferr_input.value = ""
+        page.update()
+
+    def confirmar_editar_qtd_ferramenta(e=None):
+        if not is_admin():
+            toast("Apenas ADMIN pode editar ferramentas.", error=True)
+            return
+
+        fid = editar_qtd_ferr_state.get("id")
+        if not fid:
+            toast("Ferramenta inválida para edição.", error=True)
+            return
+
+        try:
+            qtd_total = int((editar_qtd_ferr_input.value or "").strip())
+        except ValueError:
+            toast("Quantidade total deve ser um número inteiro.", error=True)
+            return
+
+        if qtd_total <= 0:
+            toast("Quantidade total deve ser maior que zero.", error=True)
+            return
+
+        try:
+            res = atualizar_quantidade_ferramenta(int(fid), qtd_total, usuario)
+            dlg_editar_qtd_ferr.open = False
+            if repo.is_offline_queued(res):
+                avisar_offline_profissional()
+            else:
+                toast("Quantidade atualizada!")
+                render_ferramentas()
+                render_coleta()
+            page.update()
+        except Exception as ex:
+            toast(str(ex), error=True)
+
+    dlg_editar_qtd_ferr = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Editar quantidade"),
+        content=ft.Column(
+            [
+                editar_qtd_ferr_nome,
+                ft.Text(
+                    "Informe a quantidade total disponível desta ferramenta.",
+                    size=12,
+                    color=ft.Colors.GREY_700,
+                ),
+                editar_qtd_ferr_input,
+            ],
+            tight=True,
+            width=360,
+        ),
+        actions=[
+            ft.TextButton("Cancelar", on_click=fechar_editar_qtd_ferramenta),
+            ft.Button("Salvar", icon=ft.Icons.SAVE, on_click=confirmar_editar_qtd_ferramenta),
+        ],
+    )
+    if dlg_editar_qtd_ferr not in page.overlay:
+        page.overlay.append(dlg_editar_qtd_ferr)
+
+    def abrir_editar_qtd_ferramenta(ferramenta: dict):
+        editar_qtd_ferr_state["id"] = int(ferramenta["id"])
+        editar_qtd_ferr_state["nome"] = ferramenta.get("nome") or ""
+        editar_qtd_ferr_nome.value = f"Ferramenta: {editar_qtd_ferr_state['nome']}"
+        editar_qtd_ferr_input.value = str(int(ferramenta.get("quantidade_total") or 1))
+        dlg_editar_qtd_ferr.open = True
+        page.update()
 
     def render_ferramentas():
         ferramentas_list.controls.clear()
@@ -992,6 +1098,26 @@ def main(page: ft.Page):
                     render_coleta()
                 return _handler
 
+            def make_edit_qtd_handler(ferramenta_local: dict):
+                def _handler(e):
+                    if not is_admin():
+                        toast("Apenas ADMIN pode editar ferramentas.", error=True)
+                        return
+                    abrir_editar_qtd_ferramenta(ferramenta_local)
+                return _handler
+
+            edit_qtd_button = ft.IconButton(
+                icon=ft.Icons.EDIT,
+                tooltip="Editar quantidade",
+                on_click=make_edit_qtd_handler(dict(f)),
+                icon_color=ft.Colors.BLUE_300,
+                disabled=not is_admin(),
+                icon_size=21,
+                width=36,
+                height=36,
+                padding=0,
+            )
+
             trailing = (
                 ft.IconButton(
                     icon=ft.Icons.BLOCK,
@@ -999,6 +1125,10 @@ def main(page: ft.Page):
                     on_click=make_disable_handler(f["id"]),
                     icon_color=ft.Colors.RED_400,
                     disabled=not is_admin(),
+                    icon_size=22,
+                    width=36,
+                    height=36,
+                    padding=0,
                 )
                 if ativo
                 else ft.IconButton(
@@ -1007,24 +1137,47 @@ def main(page: ft.Page):
                     on_click=make_enable_handler(f["id"]),
                     icon_color=ft.Colors.GREEN_600,
                     disabled=not is_admin(),
+                    icon_size=22,
+                    width=36,
+                    height=36,
+                    padding=0,
                 )
             )
 
             card = ft.Container(
-                content=ft.Row(
+                content=ft.ResponsiveRow(
                     [
                         ft.Column(
                             [
-                                ft.Text(f["nome"], weight="bold"),
-                                ft.Text(subtitle, size=12, color=ft.Colors.GREY_600),
+                                ft.Text(
+                                    f["nome"],
+                                    weight="bold",
+                                    max_lines=2,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Text(
+                                    subtitle,
+                                    size=12,
+                                    color=ft.Colors.GREY_600,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
                             ],
-                            expand=True,
+                            col=ferramenta_card_info_col,
                             spacing=2,
                         ),
-                        badge,
-                        trailing,
+                        ft.Row(
+                            [badge, edit_qtd_button, trailing],
+                            alignment=ft.MainAxisAlignment.END,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            spacing=4,
+                            wrap=True,
+                            col=ferramenta_card_acoes_col,
+                        ),
                     ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    spacing=8,
+                    run_spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
                 padding=12,
                 border=ft.Border.all(1, ft.Colors.GREY_200),
@@ -1081,6 +1234,8 @@ def main(page: ft.Page):
         icon=ft.Icons.ADD,
         on_click=on_add_ferramenta,
         disabled=True,
+        style=estilo_botao_form,
+        col=botao_form,
     )
 
     btn_importar_excel = ft.Button(
@@ -1088,12 +1243,16 @@ def main(page: ft.Page):
         icon=ft.Icons.UPLOAD_FILE,
         on_click=on_importar_excel_click,
         disabled=True,
+        style=estilo_botao_form,
+        col=botao_importacao,
     )
     btn_modelo_excel = ft.Button(
         "Criar planilha modelo",
         icon=ft.Icons.DESCRIPTION,
         on_click=lambda e: criar_planilha_modelo_excel(),
         disabled=True,
+        style=estilo_botao_form,
+        col=botao_importacao,
         )
 
     show_inativas.on_change = lambda e: render_ferramentas()
@@ -1105,12 +1264,22 @@ def main(page: ft.Page):
                 "Cadastre as ferramentas disponíveis para usar nos checklists.",
                 size=12,
                 color=ft.Colors.GREY_700,
+                max_lines=2,
             ),
             ft.Divider(),
-            ft.Row([nome_ferr]),
-            ft.Row([cat_ferr, qtd_total_ferr, btn_add_ferramenta]),
-            ft.Row([excel_path]),
-            ft.Row([btn_modelo_excel, btn_importar_excel]),
+            ft.ResponsiveRow([nome_ferr], spacing=8, run_spacing=8),
+            ft.ResponsiveRow(
+                [cat_ferr, qtd_total_ferr, btn_add_ferramenta],
+                spacing=8,
+                run_spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            ft.ResponsiveRow([excel_path], spacing=8, run_spacing=8),
+            ft.ResponsiveRow(
+                [btn_modelo_excel, btn_importar_excel],
+                spacing=8,
+                run_spacing=8,
+            ),
             excel_hint,
             ft.Row([show_inativas]),
             ft.Divider(),
@@ -1124,12 +1293,27 @@ def main(page: ft.Page):
     # ============================================================
     usuarios_list = ft.Column(spacing=8)
 
-    novo_user = ft.TextField(label="Usuário", hint_text="Ex: supervisor1", expand=True)
-    nova_senha = ft.TextField(label="Senha", password=True, can_reveal_password=True, expand=True)
+    usuario_senha_col = {"xs": 12, "sm": 6, "md": 5}
+    usuario_role_col = {"xs": 12, "sm": 6, "md": 4}
+    usuario_botao_col = {"xs": 12, "md": 3}
+    usuario_info_col = {"xs": 12, "sm": 7}
+    usuario_acoes_col = {"xs": 12, "sm": 5}
+
+    novo_user = ft.TextField(
+        label="Usuário",
+        hint_text="Ex: supervisor1",
+        col=campo_tela_inteira,
+    )
+    nova_senha = ft.TextField(
+        label="Senha",
+        password=True,
+        can_reveal_password=True,
+        col=usuario_senha_col,
+    )
     novo_role = ft.Dropdown(
         label="Tipo de acesso",
-        width=220,
         value="SUPERVISOR",
+        col=usuario_role_col,
         options=[
             ft.dropdown.Option("SUPERVISOR"),
             ft.dropdown.Option("ADMIN"),
@@ -1265,19 +1449,42 @@ def main(page: ft.Page):
                     padding=12,
                     border=ft.Border.all(1, ft.Colors.GREY_200),
                     border_radius=12,
-                    content=ft.Row(
+                    content=ft.ResponsiveRow(
                         [
                             ft.Column(
                                 [
-                                    ft.Text(u["username"], weight="bold"),
-                                    ft.Text(f"Role: {u['role']}", size=12, color=ft.Colors.GREY_600),
-                                    ft.Text("Senha atual protegida. Se esquecer, use 'Redefinir senha'.", size=11, color=ft.Colors.GREY_600),
-                                    ft.Text(f"Criado em: {u.get('criado_em') or '-'}", size=11, color=ft.Colors.GREY_600),
+                                    ft.Text(
+                                        u["username"],
+                                        weight="bold",
+                                        max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        f"Role: {u['role']}",
+                                        size=12,
+                                        color=ft.Colors.GREY_600,
+                                        max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        "Senha atual protegida. Se esquecer, use 'Redefinir senha'.",
+                                        size=11,
+                                        color=ft.Colors.GREY_600,
+                                        max_lines=2,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
+                                    ft.Text(
+                                        f"Criado em: {u.get('criado_em') or '-'}",
+                                        size=11,
+                                        color=ft.Colors.GREY_600,
+                                        max_lines=1,
+                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                    ),
                                 ],
-                                expand=True,
+                                col=usuario_info_col,
                                 spacing=2,
                             ),
-                            ft.Column(
+                            ft.Row(
                                 [
                                     ft.Switch(
                                         label="Ativo",
@@ -1292,11 +1499,15 @@ def main(page: ft.Page):
                                         on_click=make_reset(u["id"], u["username"]),
                                     ),
                                 ],
-                                horizontal_alignment=ft.CrossAxisAlignment.END,
-                                spacing=4,
+                                alignment=ft.MainAxisAlignment.END,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                spacing=8,
+                                wrap=True,
+                                col=usuario_acoes_col,
                             ),
                         ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        spacing=8,
+                        run_spacing=8,
                     ),
                 )
             )
@@ -1337,15 +1548,31 @@ def main(page: ft.Page):
         except Exception as ex:
             toast(str(ex), error=True)
 
-    btn_criar_usuario = ft.Button("Criar usuário", icon=ft.Icons.PERSON_ADD, on_click=on_criar_usuario)
+    btn_criar_usuario = ft.Button(
+        "Criar usuário",
+        icon=ft.Icons.PERSON_ADD,
+        on_click=on_criar_usuario,
+        style=estilo_botao_form,
+        col=usuario_botao_col,
+    )
 
     usuarios_view = criar_aba_rolavel(
         [
             ft.Text("Usuários", size=22, weight="bold"),
-            ft.Text("Somente ADMIN cria e gerencia usuários, inclusive outros administradores quando necessário.", size=12, color=ft.Colors.GREY_700),
+            ft.Text(
+                "Somente ADMIN cria e gerencia usuários, inclusive outros administradores quando necessário.",
+                size=12,
+                color=ft.Colors.GREY_700,
+                max_lines=3,
+            ),
             ft.Divider(),
-            ft.Row([novo_user]),
-            ft.Row([nova_senha, novo_role, btn_criar_usuario]),
+            ft.ResponsiveRow([novo_user], spacing=8, run_spacing=8),
+            ft.ResponsiveRow(
+                [nova_senha, novo_role, btn_criar_usuario],
+                spacing=8,
+                run_spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
             ft.Divider(),
             ft.Text("Lista de usuários", weight="bold"),
             usuarios_list,
@@ -3142,16 +3369,28 @@ def main(page: ft.Page):
     # ============================================================
     # VIEW: Histórico (movimentos finalizados) + Detalhes
     # ============================================================
-    historico_title = ft.Text("Histórico", size=22, weight="bold")
+    historico_header_texto_col = {"xs": 12, "md": 7}
+    historico_header_admin_col = {"xs": 12, "md": 5}
+    historico_tipo_col = {"xs": 12, "sm": 7, "md": 6}
+    historico_botao_col = {"xs": 12, "sm": 5, "md": 3}
+    historico_data_tipo_col = {"xs": 12, "sm": 5}
+    historico_data_col = {"xs": 12, "sm": 7}
+    historico_filtro_busca_col = {"xs": 12, "sm": 8}
+    historico_limpar_col = {"xs": 12, "sm": 4}
+    historico_card_info_col = {"xs": 12, "sm": 8}
+    historico_card_status_col = {"xs": 12, "sm": 4}
+
+    historico_title = ft.Text("Histórico", size=22, weight="bold", max_lines=1)
     historico_info = ft.Text(
         "Aqui aparecem os checklists já finalizadas (OK ou PENDENTE). Toque em um item para ver detalhes.",
         size=12,
         color=ft.Colors.GREY_700,
+        max_lines=4,
     )
     historico_tipo_admin = ft.Dropdown(
         label="Exibir",
         value="movimentos",
-        width=280,
+        col=historico_tipo_col,
         visible=False,
         options=[
             ft.dropdown.Option("movimentos", "Checklists concluídos"),
@@ -3160,7 +3399,7 @@ def main(page: ft.Page):
     )
 
     historico_supervisor_switch = ft.Switch(
-        label="Liberar historico para supervisores",
+        label="Liberar para supervisores",
         value=False,
         visible=False,
     )
@@ -3169,38 +3408,50 @@ def main(page: ft.Page):
         size=11,
         color=ft.Colors.GREY_700,
         visible=False,
-        text_align=ft.TextAlign.RIGHT,
+        text_align=ft.TextAlign.START,
+        max_lines=2,
+        overflow=ft.TextOverflow.ELLIPSIS,
     )
-    historico_header = ft.Row(
+    historico_header = ft.ResponsiveRow(
         [
-            ft.Column([historico_title, historico_info], expand=True, spacing=4),
+            ft.Column(
+                [historico_title, historico_info],
+                spacing=4,
+                col=historico_header_texto_col,
+            ),
             ft.Column(
                 [historico_supervisor_switch, historico_supervisor_info],
                 spacing=2,
-                horizontal_alignment=ft.CrossAxisAlignment.END,
+                horizontal_alignment=ft.CrossAxisAlignment.START,
+                col=historico_header_admin_col,
             ),
         ],
-        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+        spacing=8,
+        run_spacing=8,
         vertical_alignment=ft.CrossAxisAlignment.START,
     )
 
-    filtro_pendentes = ft.Switch(label="Mostrar apenas pendentes", value=False)
+    filtro_pendentes = ft.Switch(
+        label="Mostrar apenas pendentes",
+        value=False,
+        col=historico_filtro_busca_col,
+    )
     filtro_nome_historico = ft.TextField(
         label="Filtrar por nome",
         hint_text="Jardineiro ou supervisor",
         prefix_icon=ft.Icons.SEARCH,
-        expand=True,
+        col=campo_tela_inteira,
     )
     filtro_nome_historico_solicitacoes = ft.TextField(
         label="Buscar no historico de solicitacoes",
         hint_text="Jardineiro, aprovador ou cancelador",
         prefix_icon=ft.Icons.SEARCH,
-        expand=True,
+        col=historico_filtro_busca_col,
     )
     filtro_tipo_data_historico = ft.Dropdown(
         label="Tipo da data",
         value="dt_coleta",
-        width=180,
+        col=historico_data_tipo_col,
         options=[
             ft.dropdown.Option("dt_coleta", "Coleta"),
             ft.dropdown.Option("dt_entrega", "Entrega"),
@@ -3211,11 +3462,27 @@ def main(page: ft.Page):
         hint_text="dd/mm/aa ou dd/mm/aaaa",
         prefix_icon=ft.Icons.CALENDAR_MONTH,
         keyboard_type=ft.KeyboardType.NUMBER,
-        width=220,
+        col=historico_data_col,
     )
     historico_filtros_movimentos = ft.Column(spacing=12)
     historico_filtros_solicitacoes = ft.Column(spacing=12, visible=False)
     historico_list = ft.Column(spacing=8)
+
+    def texto_card_historico(
+        valor,
+        size: int = 12,
+        color=ft.Colors.GREY_600,
+        weight=None,
+        max_lines: int = 1,
+    ):
+        return ft.Text(
+            str(valor or ""),
+            size=size,
+            color=color,
+            weight=weight,
+            max_lines=max_lines,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
 
     det_title = ft.Text("", size=18, weight="bold")
     det_sub = ft.Text("", size=12, color=ft.Colors.GREY_700)
@@ -3332,6 +3599,8 @@ def main(page: ft.Page):
                             "Regularizar",
                             icon=ft.Icons.DONE_ALL,
                             on_click=make_reg(mv_id, fid, mv),
+                            style=estilo_botao_form,
+                            col=campo_tela_inteira,
                         )
 
                     det_list.controls.append(
@@ -3633,6 +3902,8 @@ def main(page: ft.Page):
                             "Regularizar",
                             icon=ft.Icons.DONE_ALL,
                             on_click=make_reg(mv_id, fid, mv),
+                            style=estilo_botao_form,
+                            col=campo_tela_inteira,
                         )
 
                     det_list.controls.append(
@@ -3642,33 +3913,47 @@ def main(page: ft.Page):
                             border_radius=12,
                             content=ft.Column(
                                 [
-                                    ft.Row(
+                                    ft.ResponsiveRow(
                                         [
                                             ft.Column(
                                                 [
-                                                    ft.Text(it.get("ferramenta_nome") or "-", weight="bold"),
+                                                    ft.Text(
+                                                        it.get("ferramenta_nome") or "-",
+                                                        weight="bold",
+                                                        max_lines=2,
+                                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                                    ),
                                                     ft.Text(
                                                         it.get("ferramenta_categoria") or "Sem categoria",
                                                         size=12,
                                                         color=ft.Colors.GREY_600,
+                                                        max_lines=1,
+                                                        overflow=ft.TextOverflow.ELLIPSIS,
                                                     ),
                                                     ft.Text(
                                                         f"Entrega: {int(it.get('qtd_coletada') or 0)} | "
                                                         f"Coletado: {int(it.get('qtd_entregue') or 0)}",
                                                         size=12,
                                                         color=ft.Colors.GREY_700,
+                                                        max_lines=1,
+                                                        overflow=ft.TextOverflow.ELLIPSIS,
                                                     ),
                                                     *extra,
                                                 ],
-                                                expand=True,
+                                                col=historico_card_info_col,
                                                 spacing=2,
                                             ),
-                                            badge,
+                                            ft.Row(
+                                                [badge],
+                                                alignment=ft.MainAxisAlignment.END,
+                                                col=historico_card_status_col,
+                                            ),
                                         ],
-                                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                        spacing=8,
+                                        run_spacing=8,
                                         vertical_alignment=ft.CrossAxisAlignment.START,
                                     ),
-                                    ft.Row([btn_reg], alignment=ft.MainAxisAlignment.END) if btn_reg else ft.Container(),
+                                    ft.ResponsiveRow([btn_reg], spacing=8, run_spacing=8) if btn_reg else ft.Container(),
                                 ],
                                 spacing=8,
                             ),
@@ -3919,43 +4204,34 @@ def main(page: ft.Page):
             )
 
             resumo_controls = [
-                ft.Text(f"Local / obra: {local_obra or '-'}", size=12, color=ft.Colors.GREY_600),
-                ft.Text(
-                    f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}",
-                    size=12,
-                    color=ft.Colors.GREY_600,
-                ),
+                texto_card_historico(f"Local / obra: {local_obra or '-'}", max_lines=2),
+                texto_card_historico(f"Solicitado em: {formatar_data_br(sol.get('dt_solicitacao'))}"),
             ]
             if sol.get("aprovado_por_nome"):
                 resumo_controls.append(
-                    ft.Text(
+                    texto_card_historico(
                         f"Aprovado por: {sol.get('aprovado_por_nome')}",
-                        size=12,
-                        color=ft.Colors.GREY_600,
                     )
                 )
             if sol.get("cancelado_por_nome"):
                 resumo_controls.append(
-                    ft.Text(
+                    texto_card_historico(
                         f"Cancelado por: {sol.get('cancelado_por_nome')}",
-                        size=12,
-                        color=ft.Colors.GREY_600,
                     )
                 )
             if observacao_analise:
                 resumo_controls.append(
-                    ft.Text(
+                    texto_card_historico(
                         f"Observação da análise: {observacao_analise}",
-                        size=12,
-                        color=ft.Colors.GREY_600,
+                        max_lines=2,
                     )
                 )
             if motivo_cancelamento:
                 resumo_controls.append(
-                    ft.Text(
+                    texto_card_historico(
                         f"Motivo do cancelamento: {motivo_cancelamento}",
-                        size=12,
                         color=ft.Colors.RED_400,
+                        max_lines=2,
                     )
                 )
 
@@ -3966,15 +4242,45 @@ def main(page: ft.Page):
 
             historico_list.controls.append(
                 ft.Container(
-                    padding=4,
-                    content=ft.ListTile(
-                        title=ft.Text(
-                            f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}",
-                            weight="bold",
-                        ),
-                        subtitle=ft.Column(resumo_controls, spacing=0),
-                        trailing=badge,
-                        on_click=make_open(sol),
+                    padding=12,
+                    border=ft.Border.all(1, ft.Colors.GREY_200),
+                    border_radius=12,
+                    ink=True,
+                    on_click=make_open(sol),
+                    content=ft.ResponsiveRow(
+                        [
+                            ft.Column(
+                                [
+                                    texto_card_historico(
+                                        f"Solicitação #{sol.get('id')} - {sol.get('jardineiro_nome') or '-'}",
+                                        size=14,
+                                        color=None,
+                                        weight="bold",
+                                        max_lines=2,
+                                    ),
+                                    *resumo_controls,
+                                ],
+                                spacing=2,
+                                col=historico_card_info_col,
+                            ),
+                            ft.Row(
+                                [
+                                    badge,
+                                    ft.Icon(
+                                        ft.Icons.CHEVRON_RIGHT,
+                                        size=18,
+                                        color=ft.Colors.GREY_600,
+                                    ),
+                                ],
+                                alignment=ft.MainAxisAlignment.END,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                spacing=6,
+                                col=historico_card_status_col,
+                            ),
+                        ],
+                        spacing=8,
+                        run_spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                 )
             )
@@ -4091,19 +4397,47 @@ def main(page: ft.Page):
 
             historico_list.controls.append(
                 ft.Container(
-                    padding=4,
-                    content=ft.ListTile(
-                        title=ft.Text(titulo, weight="bold"),
-                        subtitle=ft.Column(
-                            [
-                                ft.Text(f"Supervisor: {sup}", size=12, color=ft.Colors.GREY_600),
-                                ft.Text(f"Entrega: {dtc}", size=12, color=ft.Colors.GREY_600),
-                                ft.Text(f"Coleta: {dte}", size=12, color=ft.Colors.GREY_600),
-                            ],
-                            spacing=0,
-                        ),
-                        trailing=badge,
-                        on_click=make_open(mv),
+                    padding=12,
+                    border=ft.Border.all(1, ft.Colors.GREY_200),
+                    border_radius=12,
+                    ink=True,
+                    on_click=make_open(mv),
+                    content=ft.ResponsiveRow(
+                        [
+                            ft.Column(
+                                [
+                                    texto_card_historico(
+                                        titulo,
+                                        size=14,
+                                        color=None,
+                                        weight="bold",
+                                        max_lines=2,
+                                    ),
+                                    texto_card_historico(f"Supervisor: {sup}"),
+                                    texto_card_historico(f"Entrega: {dtc}"),
+                                    texto_card_historico(f"Coleta: {dte}"),
+                                ],
+                                spacing=2,
+                                col=historico_card_info_col,
+                            ),
+                            ft.Row(
+                                [
+                                    badge,
+                                    ft.Icon(
+                                        ft.Icons.CHEVRON_RIGHT,
+                                        size=18,
+                                        color=ft.Colors.GREY_600,
+                                    ),
+                                ],
+                                alignment=ft.MainAxisAlignment.END,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                spacing=6,
+                                col=historico_card_status_col,
+                            ),
+                        ],
+                        spacing=8,
+                        run_spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                 )
             )
@@ -4117,29 +4451,48 @@ def main(page: ft.Page):
     filtro_tipo_data_historico.on_change = lambda e: render_historico(recarregar=False)
     filtro_data_historico.on_change = on_change_filtro_data_historico
     historico_tipo_admin.on_change = lambda e: render_historico(recarregar=False)
-    btn_atualizar_hist = ft.Button("Atualizar", icon=ft.Icons.REFRESH, on_click=lambda e: render_historico())
+    btn_atualizar_hist = ft.Button(
+        "Atualizar",
+        icon=ft.Icons.REFRESH,
+        on_click=lambda e: render_historico(),
+        style=estilo_botao_form,
+        col=historico_botao_col,
+    )
     btn_limpar_hist = ft.TextButton(
         "Limpar filtros",
         icon=ft.Icons.CLEAR_ALL,
         on_click=limpar_filtros_historico,
+        style=estilo_botao_form,
+        col=historico_limpar_col,
     )
     btn_limpar_hist_solicitacoes = ft.TextButton(
         "Limpar busca",
         icon=ft.Icons.CLEAR_ALL,
         on_click=limpar_filtros_historico,
+        style=estilo_botao_form,
+        col=historico_limpar_col,
     )
     historico_filtros_movimentos.controls = [
-        ft.Row([filtro_nome_historico]),
-        ft.Row([filtro_tipo_data_historico, filtro_data_historico], spacing=12),
-        ft.Row(
+        ft.ResponsiveRow([filtro_nome_historico], spacing=8, run_spacing=8),
+        ft.ResponsiveRow(
+            [filtro_tipo_data_historico, filtro_data_historico],
+            spacing=8,
+            run_spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        ft.ResponsiveRow(
             [filtro_pendentes, btn_limpar_hist],
-            spacing=12,
+            spacing=8,
+            run_spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
     ]
     historico_filtros_solicitacoes.controls = [
-        ft.Row(
+        ft.ResponsiveRow(
             [filtro_nome_historico_solicitacoes, btn_limpar_hist_solicitacoes],
-            spacing=12,
+            spacing=8,
+            run_spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
     ]
 
@@ -4147,9 +4500,11 @@ def main(page: ft.Page):
         [
             historico_header,
             ft.Divider(),
-            ft.Row(
+            ft.ResponsiveRow(
                 [historico_tipo_admin, btn_atualizar_hist],
-                spacing=12,
+                spacing=8,
+                run_spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 visible=True,
             ),
             historico_filtros_movimentos,
@@ -4614,13 +4969,14 @@ def main(page: ft.Page):
             nav = ft.NavigationBar(
                 selected_index=0,
                 destinations=[
-                    Destination(icon=ft.Icons.HANDYMAN, label="Ferramentas"),
-                    Destination(icon=ft.Icons.PEOPLE, label="Usuários"),
-                    Destination(icon=ft.Icons.ASSIGNMENT, label="Solicitações"),
-                    Destination(icon=ft.Icons.LOGOUT, label="Entrega"),
-                    Destination(icon=ft.Icons.LOGIN, label="Coleta"),
-                    Destination(icon=ft.Icons.HISTORY, label="Histórico"),
+                    Destination(icon=ft.Icons.HANDYMAN, label="Ferr."),
+                    Destination(icon=ft.Icons.PEOPLE, label="Usu."),
+                    Destination(icon=ft.Icons.ASSIGNMENT, label="Solic."),
+                    Destination(icon=ft.Icons.LOGOUT, label="Entr."),
+                    Destination(icon=ft.Icons.LOGIN, label="Col."),
+                    Destination(icon=ft.Icons.HISTORY, label="Hist."),
                 ],
+                label_padding=ft.Padding.only(top=2),
                 on_change=lambda e: go_admin(e.control.selected_index),
             )
             page.add(nav)
@@ -4628,19 +4984,20 @@ def main(page: ft.Page):
 
         elif usuario.get("role") == "SUPERVISOR":
             destinos_supervisor = [
-                Destination(icon=ft.Icons.ASSIGNMENT, label="Solicitações"),
-                Destination(icon=ft.Icons.LOGOUT, label="Entrega"),
-                Destination(icon=ft.Icons.LOGIN, label="Coleta"),
+                Destination(icon=ft.Icons.ASSIGNMENT, label="Solic."),
+                Destination(icon=ft.Icons.LOGOUT, label="Entr."),
+                Destination(icon=ft.Icons.LOGIN, label="Col."),
             ]
 
             if supervisor_pode_ver_historico():
                 destinos_supervisor.append(
-                    Destination(icon=ft.Icons.HISTORY, label="Histórico")
+                    Destination(icon=ft.Icons.HISTORY, label="Hist.")
                 )
 
             nav = ft.NavigationBar(
                 selected_index=0,
                 destinations=destinos_supervisor,
+                label_padding=ft.Padding.only(top=2),
                 on_change=lambda e: go_supervisor(e.control.selected_index),
             )
             page.add(nav)
@@ -4650,9 +5007,10 @@ def main(page: ft.Page):
             nav = ft.NavigationBar(
                 selected_index=0,
                 destinations=[
-                    Destination(icon=ft.Icons.ASSIGNMENT_ADD, label="Solicitação"),
-                    Destination(icon=ft.Icons.HISTORY, label="Meus pedidos"),
+                    Destination(icon=ft.Icons.ASSIGNMENT_ADD, label="Solicitar"),
+                    Destination(icon=ft.Icons.HISTORY, label="Pedidos"),
                 ],
+                label_padding=ft.Padding.only(top=2),
                 on_change=lambda e: go_jardineiro(e.control.selected_index),
             )
             page.add(nav)

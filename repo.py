@@ -523,6 +523,24 @@ def criar_ferramenta(
     return True
 
 
+def atualizar_quantidade_ferramenta(
+    ferramenta_id: int,
+    quantidade_total: int,
+    user_admin: dict | None = None,
+) -> bool:
+    payload = {"quantidade_total": int(quantidade_total)}
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/ferramentas/{int(ferramenta_id)}/quantidade",
+        json=payload,
+        headers=_headers(user_admin),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return True
+
+
 def desativar_ferramenta(ferramenta_id: int, user_admin: dict | None = None) -> bool:
     r = _request(
         "POST",

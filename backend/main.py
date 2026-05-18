@@ -314,6 +314,10 @@ class FerramentaIn(BaseModel):
     quantidade_total: int = 1
 
 
+class FerramentaQuantidadeIn(BaseModel):
+    quantidade_total: int
+
+
 class UsuarioIn(BaseModel):
     username: str
     senha: str
@@ -609,6 +613,47 @@ def post_ferramenta(
             raise HTTPException(status_code=400, detail=f"Erro ao criar ferramenta: {ex}")
 
     return {"ok": True}
+
+
+@app.post("/ferramentas/{fid}/quantidade")
+def atualizar_quantidade_ferr(
+    fid: int,
+    data: FerramentaQuantidadeIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin(user)
+
+    quantidade_total = int(data.quantidade_total or 0)
+    if quantidade_total <= 0:
+        raise HTTPException(status_code=400, detail="Quantidade total deve ser maior que zero.")
+
+    ferramenta = obter_ferramenta_por_id(fid)
+    if not ferramenta:
+        raise HTTPException(status_code=404, detail="Ferramenta não encontrada.")
+
+    em_aberto = calcular_qtd_em_aberto(fid)
+    reservado = calcular_qtd_reservada_solicitacoes(fid)
+    minimo_necessario = em_aberto + reservado
+    if quantidade_total < minimo_necessario:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Quantidade total não pode ser menor que a quantidade em uso ou reservada "
+                f"({minimo_necessario})."
+            ),
+        )
+
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE ferramentas SET quantidade_total=%s WHERE id=%s",
+            (quantidade_total, fid),
+        )
+        conn.commit()
+
+    return {"ok": True, "quantidade_total": quantidade_total}
 
 
 @app.post("/ferramentas/{fid}/ativar")
