@@ -1,0 +1,10 @@
+[app]
+name = "P.Garden Checklist"
+
+
+[android]
+package = "com.pgarden.checklist"
+icon = "assets/logo_p_garden.png"
+
+[build]
+include_packages = ["certifi", "requests", "urllib3", "idna", "charset_normalizer"]

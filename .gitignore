@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+.pytest_cache/
+
+# Ambiente / segredos
+.env
+backend/.env
+*.env
+
+# Banco local (sqlite)
+*.db
+backend/app.db
+app.db
+
+# Venv
+venv/
+.venv/
+
+# Build / cache local
+build/
+dist/
+offline_queue_store.json
+ui_cache_store.json
+
+# VSCode
+.vscode/

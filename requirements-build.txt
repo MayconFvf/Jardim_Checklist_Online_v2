@@ -1,0 +1,3 @@
+-r requirements.txt
+flet[all]>=0.84,<0.86
+pyinstaller>=6.14,<7
