@@ -1,13 +1,38 @@
 ﻿# repo.py (RAIZ DO APP FLET) - CORRIGIDO
 import os
 import ssl
+import threading
 import time
 import requests
 from requests.adapters import HTTPAdapter
 from urllib.parse import urlsplit, urlunsplit
-from urllib3.exceptions import MaxRetryError, NameResolutionError
+from urllib3.exceptions import MaxRetryError, NameResolutionError, NewConnectionError
 
-OFFICIAL_API_BASE_URL = "https://apilocal.tail7f0a7e.ts.net"
+
+DEFAULT_API_BASE_URL_PRIMARY = "https://apilocal.tail7f0a7e.ts.net"
+DEFAULT_API_BASE_URL_FALLBACK = "https://maycon.tail7f0a7e.ts.net"
+
+
+def _read_base_url(env_name: str, default: str, *, allow_empty: bool = False) -> str:
+    raw = os.getenv(env_name)
+    if raw is None:
+        raw = default
+    raw = str(raw).strip().rstrip("/")
+    if not raw and not allow_empty:
+        return default.rstrip("/")
+    return raw
+
+
+API_BASE_URL_PRIMARY = _read_base_url("API_BASE_URL_PRIMARY", DEFAULT_API_BASE_URL_PRIMARY)
+API_BASE_URL_FALLBACK = _read_base_url(
+    "API_BASE_URL_FALLBACK",
+    DEFAULT_API_BASE_URL_FALLBACK,
+    allow_empty=True,
+)
+if API_BASE_URL_FALLBACK == API_BASE_URL_PRIMARY:
+    API_BASE_URL_FALLBACK = ""
+
+OFFICIAL_API_BASE_URL = API_BASE_URL_PRIMARY
 OFFICIAL_API_HOST = urlsplit(OFFICIAL_API_BASE_URL).hostname or ""
 
 
@@ -40,6 +65,7 @@ DEFAULT_TIMEOUT = int(os.getenv("API_TIMEOUT", "8"))
 DEFAULT_RETRIES = int(os.getenv("API_RETRIES", "1"))
 DEFAULT_MAX_ATTEMPTS = int(os.getenv("API_MAX_ATTEMPTS", str(DEFAULT_RETRIES + 1)))
 DEFAULT_RETRY_BACKOFFS = (1, 2, 4)
+API_FAILOVER_TTL_SECONDS = max(1, int(os.getenv("API_FAILOVER_TTL_SECONDS", "300")))
 FRIENDLY_RETRY_MESSAGE = "Falha temporária de conexão. Tentando novamente..."
 FRIENDLY_CONNECTION_ERROR = "Não foi possível conectar ao servidor. Tente novamente em instantes."
 TEMPORARY_NETWORK_EXCEPTIONS = (
@@ -48,6 +74,7 @@ TEMPORARY_NETWORK_EXCEPTIONS = (
     requests.exceptions.Timeout,
     MaxRetryError,
     NameResolutionError,
+    NewConnectionError,
     ssl.SSLError,
 )
 
@@ -55,10 +82,24 @@ OFFLINE_SENTINEL = "OFFLINE_QUEUED"
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 OFFLINE_QUEUE_CB = None  # callback que o app.py registra
 AUTH_CONTEXT: dict = {}
+PRIMARY_API_HOST = (urlsplit(API_BASE_URL_PRIMARY).hostname or "").strip().lower()
+FALLBACK_API_HOST = (urlsplit(API_BASE_URL_FALLBACK).hostname or "").strip().lower()
+FAILOVER_STATE_LOCK = threading.Lock()
+FAILOVER_STATE = {
+    "preferred_base_url": API_BASE_URL_PRIMARY,
+    "fallback_until": 0.0,
+}
 
 
 class TemporaryConnectionError(Exception):
     pass
+
+
+class _EndpointTemporaryConnectionError(Exception):
+    def __init__(self, url: str, last_exception: Exception | None):
+        super().__init__(str(last_exception) if last_exception else FRIENDLY_CONNECTION_ERROR)
+        self.url = url
+        self.last_exception = last_exception
 
 
 def set_offline_queue_callback(cb):
@@ -139,6 +180,132 @@ def _detail_text(r) -> str:
     return str(getattr(r, "text", "") or "")
 
 
+def _log_api(msg: str):
+    print(f"[API] {msg}")
+
+
+def _has_fallback() -> bool:
+    return bool(API_BASE_URL_FALLBACK and API_BASE_URL_FALLBACK != API_BASE_URL_PRIMARY)
+
+
+def _api_label_from_url(url: str) -> str:
+    host = (urlsplit(str(url or "")).hostname or "").strip().lower()
+    if host == PRIMARY_API_HOST:
+        return "primário"
+    if _has_fallback() and host == FALLBACK_API_HOST:
+        return "fallback"
+    return "api"
+
+
+def _rebuild_url_with_base(url: str, base_url: str) -> str:
+    target = urlsplit(str(url or "").strip())
+    base = urlsplit(base_url)
+    path = target.path or ""
+    if path and not path.startswith("/"):
+        path = f"/{path}"
+    base_path = (base.path or "").rstrip("/")
+    full_path = f"{base_path}{path}" if base_path else path
+    return urlunsplit((base.scheme, base.netloc, full_path or "/", target.query, target.fragment))
+
+
+def _clear_fallback_preference(*, reason: str | None = None):
+    was_fallback = False
+    with FAILOVER_STATE_LOCK:
+        was_fallback = FAILOVER_STATE["preferred_base_url"] == API_BASE_URL_FALLBACK
+        FAILOVER_STATE["preferred_base_url"] = API_BASE_URL_PRIMARY
+        FAILOVER_STATE["fallback_until"] = 0.0
+    if was_fallback and reason:
+        _log_api(reason)
+
+
+def _is_fallback_preferred() -> bool:
+    if not _has_fallback():
+        return False
+
+    now = time.monotonic()
+    with FAILOVER_STATE_LOCK:
+        if FAILOVER_STATE["preferred_base_url"] != API_BASE_URL_FALLBACK:
+            return False
+        if FAILOVER_STATE["fallback_until"] <= now:
+            FAILOVER_STATE["preferred_base_url"] = API_BASE_URL_PRIMARY
+            FAILOVER_STATE["fallback_until"] = 0.0
+            return False
+        return True
+
+
+def _activate_fallback_preference():
+    if not _has_fallback():
+        return
+
+    with FAILOVER_STATE_LOCK:
+        FAILOVER_STATE["preferred_base_url"] = API_BASE_URL_FALLBACK
+        FAILOVER_STATE["fallback_until"] = time.monotonic() + API_FAILOVER_TTL_SECONDS
+    _log_api(
+        f"fallback funcionou | base={API_BASE_URL_FALLBACK} | preferindo reserva por {API_FAILOVER_TTL_SECONDS}s"
+    )
+
+
+def _build_candidate_urls(url: str) -> list[str]:
+    bases = [API_BASE_URL_PRIMARY]
+    if _is_fallback_preferred() and _has_fallback():
+        bases = [API_BASE_URL_FALLBACK, API_BASE_URL_PRIMARY]
+    elif _has_fallback():
+        bases.append(API_BASE_URL_FALLBACK)
+
+    candidates: list[str] = []
+    for base_url in bases:
+        candidate = _rebuild_url_with_base(url, base_url)
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def _request_with_retry(
+    method: str,
+    url: str,
+    *,
+    json=None,
+    params=None,
+    headers=None,
+    timeout=DEFAULT_TIMEOUT,
+    max_attempts=DEFAULT_MAX_ATTEMPTS,
+    retry_backoffs=DEFAULT_RETRY_BACKOFFS,
+    on_attempt=None,
+    on_retry=None,
+):
+    last_ex = None
+
+    for attempt in range(1, max_attempts + 1):
+        if on_attempt:
+            try:
+                on_attempt(attempt, max_attempts)
+            except Exception:
+                pass
+        try:
+            return SESSION.request(
+                method,
+                url,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+        except TEMPORARY_NETWORK_EXCEPTIONS as ex:
+            last_ex = ex
+            if attempt >= max_attempts:
+                break
+
+            delay = retry_backoffs[min(attempt - 1, len(retry_backoffs) - 1)]
+            if on_retry:
+                try:
+                    on_retry(attempt, max_attempts, ex, delay)
+                except Exception:
+                    pass
+            time.sleep(delay)
+
+    raise _EndpointTemporaryConnectionError(url, last_ex)
+
+
 def _queue_http_request(method: str, url: str, *, json=None, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
     if not OFFLINE_QUEUE_CB:
         return
@@ -178,40 +345,52 @@ def safe_request(
     allow_queue=True,
     on_attempt=None,
     on_retry=None,
+    on_failover=None,
 ):
     last_ex = None
     method = (method or "GET").upper()
     max_attempts = max(1, int(max_attempts or 1))
     retry_backoffs = tuple(retry_backoffs or DEFAULT_RETRY_BACKOFFS)
+    candidate_urls = _build_candidate_urls(url)
 
-    for attempt in range(1, max_attempts + 1):
-        if on_attempt:
-            try:
-                on_attempt(attempt, max_attempts)
-            except Exception:
-                pass
+    for index, candidate_url in enumerate(candidate_urls):
+        label = _api_label_from_url(candidate_url)
+        _log_api(f"tentando {label} | {candidate_url}")
         try:
-            return SESSION.request(
+            response = _request_with_retry(
                 method,
-                url,
+                candidate_url,
                 json=json,
                 params=params,
                 headers=headers,
                 timeout=timeout,
+                max_attempts=max_attempts,
+                retry_backoffs=retry_backoffs,
+                on_attempt=on_attempt,
+                on_retry=on_retry,
             )
-        except TEMPORARY_NETWORK_EXCEPTIONS as ex:
-            last_ex = ex
-            if attempt >= max_attempts:
-                break
+            if label == "fallback":
+                _activate_fallback_preference()
+            else:
+                _clear_fallback_preference(
+                    reason="primário voltou a responder | preferência restaurada para o servidor principal"
+                )
+            return response
+        except _EndpointTemporaryConnectionError as ex:
+            last_ex = ex.last_exception
+            err_name = ex.last_exception.__class__.__name__ if ex.last_exception else "ErroDesconhecido"
+            _log_api(f"{label} falhou | erro={err_name}")
 
-            delay = retry_backoffs[min(attempt - 1, len(retry_backoffs) - 1)]
-            if on_retry:
+            has_next_candidate = index + 1 < len(candidate_urls)
+            if has_next_candidate and on_failover:
+                next_label = _api_label_from_url(candidate_urls[index + 1])
                 try:
-                    on_retry(attempt, max_attempts, ex, delay)
+                    on_failover(label, next_label)
                 except Exception:
                     pass
-            time.sleep(delay)
-            continue
+            if has_next_candidate:
+                continue
+            break
 
     if allow_queue and _can_queue_request(method, url) and OFFLINE_QUEUE_CB:
         _queue_http_request(
@@ -239,6 +418,7 @@ def _request(
     retry_backoffs=DEFAULT_RETRY_BACKOFFS,
     on_attempt=None,
     on_retry=None,
+    on_failover=None,
 ):
     return safe_request(
         method,
@@ -252,6 +432,7 @@ def _request(
         allow_queue=True,
         on_attempt=on_attempt,
         on_retry=on_retry,
+        on_failover=on_failover,
     )
 
 
@@ -267,6 +448,7 @@ def _request_no_queue(
     retry_backoffs=DEFAULT_RETRY_BACKOFFS,
     on_attempt=None,
     on_retry=None,
+    on_failover=None,
 ):
     return safe_request(
         method,
@@ -280,6 +462,7 @@ def _request_no_queue(
         allow_queue=False,
         on_attempt=on_attempt,
         on_retry=on_retry,
+        on_failover=on_failover,
     )
 
 
@@ -506,6 +689,7 @@ def autenticar(
     retry_backoffs=DEFAULT_RETRY_BACKOFFS,
     on_attempt=None,
     on_retry=None,
+    on_failover=None,
 ) -> dict:
     payload = {"username": username, "senha": senha}
     r = _request_no_queue(
@@ -518,6 +702,7 @@ def autenticar(
         retry_backoffs=retry_backoffs,
         on_attempt=on_attempt,
         on_retry=on_retry,
+        on_failover=on_failover,
     )
     return _raise_for_api(r)  # {id, username, role}
 

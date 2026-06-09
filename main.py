@@ -1146,10 +1146,13 @@ def main(page: ft.Page):
 
     btn_logout = ft.IconButton(icon=ft.Icons.LOGOUT, tooltip="Sair", on_click=logout)
 
-    from repo import API_BASE_URL
+    from repo import API_BASE_URL_FALLBACK, API_BASE_URL_PRIMARY
 
     api_info = ft.Text(
-        f"API: {API_BASE_URL}",
+        (
+            f"API principal: {API_BASE_URL_PRIMARY}"
+            + (f"\nAPI reserva: {API_BASE_URL_FALLBACK}" if API_BASE_URL_FALLBACK else "")
+        ),
         size=11,
         color=ft.Colors.GREY_500,
         selectable=True,
@@ -5823,6 +5826,19 @@ def main(page: ft.Page):
                 session_id=session_id,
             )
 
+        def login_failover_callback(from_label, to_label):
+            if not _is_login_session_active(session_id):
+                return
+            _log_login(
+                f"failover acionado | sessao={session_id} de={from_label} para={to_label}"
+            )
+            if from_label == "primário" and to_label == "fallback":
+                atualizar_status_login(
+                    "Servidor principal indisponível. Tentando servidor reserva...",
+                    carregando=True,
+                    session_id=session_id,
+                )
+
         def login_worker():
             final_state = "desconhecido"
             try:
@@ -5831,6 +5847,7 @@ def main(page: ft.Page):
                     senha,
                     on_attempt=login_attempt_callback,
                     on_retry=login_retry_callback,
+                    on_failover=login_failover_callback,
                 )
 
                 if not _is_login_session_active(session_id):
