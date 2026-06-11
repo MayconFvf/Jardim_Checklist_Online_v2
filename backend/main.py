@@ -366,6 +366,14 @@ class UsuarioAtivoIn(BaseModel):
     ativo: int
 
 
+class UsuarioRoleIn(BaseModel):
+    role: str
+
+
+class UsuarioUsernameIn(BaseModel):
+    username: str
+
+
 class UsuarioSenhaIn(BaseModel):
     senha: str
 
@@ -392,6 +400,12 @@ class EntregasIn(BaseModel):
 class FinalizarIn(BaseModel):
     observacao: str | None = None
     justificativa_falta: str | None = None
+
+
+class MovimentoEventoIn(BaseModel):
+    evento: str
+    tipo_evento: str | None = None
+    detalhes: str | None = None
 
 
 class RegularizarIn(BaseModel):
@@ -461,6 +475,139 @@ def criar_alerta_admin(tipo: str, movimento_id: int, jardineiro_nome: str, mensa
             VALUES (%s, %s, %s, %s, 0, NOW())
         """, (tipo, movimento_id, jardineiro_nome, mensagem))
         conn.commit()
+
+
+TIPOS_EVENTO_MOVIMENTO = {
+    "SOLICITACAO_CRIADA",
+    "SOLICITACAO_APROVADA",
+    "ENTREGA_INICIADA",
+    "ENTREGA_FINALIZADA",
+    "COLETA_INICIADA",
+    "COLETA_FINALIZADA",
+    "PEDIDO_REABERTO",
+    "PEDIDO_EDITADO",
+    "REGULARIZACAO_ITEM",
+}
+
+
+def _normalizar_tipo_evento_movimento(tipo_evento: str | None) -> str:
+    tipo = (tipo_evento or "").strip().upper()
+    if tipo not in TIPOS_EVENTO_MOVIMENTO:
+        raise HTTPException(status_code=400, detail="Tipo de evento de movimento invalido.")
+    return tipo
+
+
+def _inferir_tipo_evento_movimento(evento: str) -> str:
+    texto = (evento or "").strip().upper()
+    if "REABERT" in texto:
+        return "PEDIDO_REABERTO"
+    if "ALTERAD" in texto or "EDITAD" in texto:
+        return "PEDIDO_EDITADO"
+    if "COLETA" in texto and "FINALIZ" in texto:
+        return "COLETA_FINALIZADA"
+    if "ENTREGA" in texto and "FINALIZ" in texto:
+        return "ENTREGA_FINALIZADA"
+    if "REGULARIZ" in texto:
+        return "REGULARIZACAO_ITEM"
+    return "PEDIDO_EDITADO"
+
+
+def _row_to_evento_movimento(row) -> dict:
+    if not row:
+        return {}
+    if hasattr(row, "get"):
+        return dict(row)
+    return {
+        "id": row[0],
+        "movimento_id": row[1],
+        "tipo_evento": row[2],
+        "usuario_id": row[3],
+        "usuario_nome": row[4],
+        "criado_em": row[5],
+        "detalhes": row[6],
+    }
+
+
+def _registrar_evento_movimento_tx(
+    cur,
+    movimento_id: int,
+    tipo_evento: str,
+    user: dict,
+    detalhes: str | None = None,
+    *,
+    somente_se_nao_existir: bool = False,
+) -> dict:
+    tipo = _normalizar_tipo_evento_movimento(tipo_evento)
+    usuario_id = int(user.get("id") or 0) if user and user.get("id") else None
+    usuario_nome = (user.get("username") or f"Usuario {usuario_id or '-'}").strip()
+    detalhes_limpos = (detalhes or "").strip() or None
+
+    if somente_se_nao_existir:
+        cur.execute(
+            """
+            SELECT id, movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes
+            FROM movimentos_eventos
+            WHERE movimento_id=%s AND tipo_evento=%s
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (movimento_id, tipo),
+        )
+        existente = cur.fetchone()
+        if existente:
+            return _row_to_evento_movimento(existente)
+
+    cur.execute(
+        """
+        INSERT INTO movimentos_eventos (
+            movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes
+        )
+        VALUES (%s, %s, %s, %s, NOW(), %s)
+        RETURNING id, movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes
+        """,
+        (movimento_id, tipo, usuario_id, usuario_nome, detalhes_limpos),
+    )
+    return _row_to_evento_movimento(cur.fetchone())
+
+
+def _append_evento_movimento_tx(
+    cur,
+    movimento_id: int,
+    evento: str,
+    user: dict,
+    tipo_evento: str | None = None,
+    detalhes: str | None = None,
+) -> str:
+    evento_limpo = (evento or "").strip()
+    if not evento_limpo:
+        raise HTTPException(status_code=400, detail="Informe o evento do movimento.")
+
+    usuario_nome = (user.get("username") or f"Usuario {user.get('id')}").strip()
+    cur.execute("SELECT to_char(NOW() AT TIME ZONE 'America/Sao_Paulo', 'DD/MM/YYYY HH24:MI') AS quando")
+    row = cur.fetchone() or {}
+    quando = row.get("quando") if hasattr(row, "get") else row[0]
+    texto_evento = f"{evento_limpo} por {usuario_nome} em {quando}"
+
+    cur.execute(
+        """
+        UPDATE movimentos
+        SET observacao = CASE
+            WHEN observacao IS NULL OR observacao = '' THEN %s
+            ELSE observacao || ' | ' || %s
+        END
+        WHERE id=%s
+        """,
+        (texto_evento, texto_evento, movimento_id),
+    )
+    _registrar_evento_movimento_tx(
+        cur,
+        movimento_id,
+        tipo_evento or _inferir_tipo_evento_movimento(evento_limpo),
+        user,
+        detalhes or evento_limpo,
+    )
+    return texto_evento
+
 
 def expirar_solicitacoes_vencidas(force: bool = False):
     global _LAST_SOLICITACAO_SWEEP_TS
@@ -1036,6 +1183,88 @@ def set_usuario_ativo(
     _invalidate_user_session_cache(uid)
 
     return {"ok": True}
+
+
+@app.post("/usuarios/{uid}/role")
+def set_usuario_role(
+    uid: int,
+    data: UsuarioRoleIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin(user)
+
+    novo_role = (data.role or "").strip().upper()
+    if novo_role not in ("ADMIN", "SUPERVISOR", "JARDINEIRO"):
+        raise HTTPException(status_code=400, detail="Role invalida.")
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT id, username, role FROM usuarios WHERE id=%s LIMIT 1 FOR UPDATE", (uid,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Usuario nao encontrado.")
+        if row["username"] == "admin":
+            raise HTTPException(status_code=400, detail="Nao e permitido alterar a hierarquia do admin padrao.")
+
+        role_anterior = (row["role"] or "").strip().upper()
+        if role_anterior != novo_role:
+            cur.execute("UPDATE usuarios SET role=%s WHERE id=%s", (novo_role, uid))
+            # Auditoria administrativa preparada:
+            # quando existir tabela/log admin, registrar:
+            # f"Perfil do usuario {row['username']} alterado de {role_anterior} para {novo_role} por {user['username']} em data/hora"
+        conn.commit()
+
+    _invalidate_user_session_cache(uid)
+    return {
+        "ok": True,
+        "id": uid,
+        "username": row["username"],
+        "role_anterior": role_anterior,
+        "role": novo_role,
+    }
+
+
+@app.post("/usuarios/{uid}/username")
+def set_usuario_username(
+    uid: int,
+    data: UsuarioUsernameIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin(user)
+
+    novo_username = (data.username or "").strip()
+    if not novo_username:
+        raise HTTPException(status_code=400, detail="Username obrigatorio.")
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT id, username FROM usuarios WHERE id=%s LIMIT 1 FOR UPDATE", (uid,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Usuario nao encontrado.")
+        if row["username"] == "admin":
+            raise HTTPException(status_code=400, detail="Nao e permitido renomear o admin padrao.")
+
+        username_anterior = row["username"]
+        if username_anterior != novo_username:
+            try:
+                cur.execute("UPDATE usuarios SET username=%s WHERE id=%s", (novo_username, uid))
+            except Exception as ex:
+                conn.rollback()
+                raise HTTPException(status_code=400, detail=f"Erro ao alterar usuario: {ex}")
+        conn.commit()
+
+    _invalidate_user_session_cache(uid)
+    return {
+        "ok": True,
+        "id": uid,
+        "username_anterior": username_anterior,
+        "username": novo_username,
+    }
 
 
 @app.post("/usuarios/{uid}/senha")
@@ -1665,6 +1894,21 @@ def aprovar_solicitacao(
         row = cur2.fetchone()
         movimento_id = int(row["id"])
 
+        _registrar_evento_movimento_tx(
+            cur2,
+            movimento_id,
+            "SOLICITACAO_APROVADA",
+            user,
+            f"Solicitacao #{solicitacao_id} aprovada para {sol['jardineiro_nome']}.",
+        )
+        _registrar_evento_movimento_tx(
+            cur2,
+            movimento_id,
+            "ENTREGA_INICIADA",
+            user,
+            f"Movimento criado a partir da solicitacao #{solicitacao_id}.",
+        )
+
         for it in itens:
             cur2.execute(
                 """
@@ -1742,8 +1986,16 @@ def criar_movimento(
         row = cur2.fetchone()
         if not row:
             raise HTTPException(status_code=500, detail="Falha ao criar movimento (sem ID retornado).")
+        movimento_id = int(row[0])
+        _registrar_evento_movimento_tx(
+            cur2,
+            movimento_id,
+            "ENTREGA_INICIADA",
+            user,
+            f"Entrega manual iniciada para {jard}.",
+        )
         conn.commit()
-        return {"id": int(row[0])}
+        return {"id": movimento_id}
 
 @app.get("/movimentos/abertos")
 def listar_movimentos_abertos(
@@ -1763,6 +2015,129 @@ def listar_movimentos_abertos(
             """
         )
         return cur.fetchall()
+
+@app.post("/movimentos/{movimento_id}/reabrir-entrega")
+def reabrir_entrega_movimento(
+    movimento_id: int,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT id, status, jardineiro_nome, dt_coleta, supervisor_nome, solicitacao_id
+            FROM movimentos
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (movimento_id,),
+        )
+        mov = cur.fetchone()
+        if not mov:
+            raise HTTPException(status_code=404, detail="Movimento não encontrado.")
+
+        status_atual = (mov.get("status") or "").upper()
+        if status_atual not in ("ABERTO", "OK", "PENDENTE", "REGULARIZADO"):
+            raise HTTPException(status_code=400, detail="Esse movimento não pode ser reaberto.")
+
+        if status_atual != "ABERTO":
+            cur.execute(
+                """
+                UPDATE movimentos
+                SET status='ABERTO'
+                WHERE id=%s
+                """,
+                (movimento_id,),
+            )
+
+        evento = _append_evento_movimento_tx(
+            cur,
+            movimento_id,
+            "Entrega reaberta",
+            user,
+            tipo_evento="PEDIDO_REABERTO",
+            detalhes=f"Pedido reaberto a partir do status {status_atual}.",
+        )
+        conn.commit()
+
+    return {
+        "ok": True,
+        "id": int(movimento_id),
+        "status": "ABERTO",
+        "jardineiro_nome": mov.get("jardineiro_nome"),
+        "dt_coleta": mov.get("dt_coleta"),
+        "supervisor_nome": mov.get("supervisor_nome"),
+        "solicitacao_id": mov.get("solicitacao_id"),
+        "evento": evento,
+    }
+
+
+@app.post("/movimentos/{movimento_id}/eventos")
+def registrar_evento_movimento(
+    movimento_id: int,
+    data: MovimentoEventoIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id FROM movimentos WHERE id=%s LIMIT 1 FOR UPDATE",
+            (movimento_id,),
+        )
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Movimento não encontrado.")
+
+        evento = _append_evento_movimento_tx(
+            cur,
+            movimento_id,
+            data.evento,
+            user,
+            tipo_evento=data.tipo_evento,
+            detalhes=data.detalhes,
+        )
+        conn.commit()
+
+    return {"ok": True, "evento": evento}
+
+
+@app.get("/movimentos/{movimento_id}/eventos")
+def listar_eventos_movimento(
+    movimento_id: int,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_historico_access(user)
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                id,
+                movimento_id,
+                tipo_evento,
+                usuario_id,
+                usuario_nome,
+                criado_em,
+                detalhes
+            FROM movimentos_eventos
+            WHERE movimento_id=%s
+            ORDER BY criado_em ASC, id ASC
+            """,
+            (movimento_id,),
+        )
+        return cur.fetchall()
+
 
 # =========================
 # HISTÓRICO
@@ -2070,6 +2445,14 @@ def salvar_entregas_do_movimento(
                 (q, movimento_id, int(fid)),
             )
 
+        _registrar_evento_movimento_tx(
+            cur,
+            movimento_id,
+            "COLETA_INICIADA",
+            user,
+            "Coleta/devolucao iniciada ou salva.",
+            somente_se_nao_existir=True,
+        )
         conn.commit()
 
     return {"ok": True}
@@ -2179,11 +2562,22 @@ def finalizar_movimento(
             UPDATE movimentos
             SET dt_entrega=NOW(),
                 status=%s,
-                observacao=%s,
+                observacao = CASE
+                    WHEN %s IS NULL THEN observacao
+                    WHEN observacao IS NULL OR observacao = '' THEN %s
+                    ELSE observacao || ' | ' || %s
+                END,
                 justificativa_falta=%s
             WHERE id=%s
             """,
-            (status, observacao, justificativa_falta, movimento_id),
+            (status, observacao, observacao, observacao, justificativa_falta, movimento_id),
+        )
+        _registrar_evento_movimento_tx(
+            cur2,
+            movimento_id,
+            "COLETA_FINALIZADA",
+            user,
+            f"Coleta/devolucao finalizada com status {status}.",
         )
         conn.commit()
 
@@ -2305,6 +2699,13 @@ def regularizar_item(
             WHERE movimento_id=%s AND ferramenta_id=%s
             """,
             (qtd_entregue, observacao, movimento_id, ferramenta_id),
+        )
+        _registrar_evento_movimento_tx(
+            cur2,
+            movimento_id,
+            "REGULARIZACAO_ITEM",
+            user,
+            f"Ferramenta {ferramenta_id} regularizada. Quantidade devolvida: {qtd_entregue}.",
         )
         conn.commit()
 

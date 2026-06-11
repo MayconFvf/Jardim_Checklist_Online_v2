@@ -16,10 +16,15 @@ from repo import (
     carregar_movimento_aberto,
     salvar_entregas_do_movimento,
     finalizar_movimento,
+    reabrir_entrega,
+    registrar_evento_movimento,
+    listar_eventos_movimento,
     # Auth / Users
     autenticar,
     criar_usuario,
     listar_usuarios,
+    alterar_tipo_usuario,
+    alterar_nome_usuario,
     redefinir_senha_usuario,
     set_usuario_ativo,
     obter_config_historico_supervisor,
@@ -444,6 +449,87 @@ def main(page: ft.Page):
 
     def movimento_liberado_para_coleta(movimento_id: int) -> bool:
         return bool(cache_get(f"movimento_liberado_para_coleta_{int(movimento_id)}", False))
+
+    def marcar_movimento_reaberto_entrega(movimento_id: int, reaberto: bool = True):
+        cache_name = f"movimento_reaberto_entrega_{int(movimento_id)}"
+        if reaberto:
+            cache_set(cache_name, True)
+        else:
+            cache_delete(cache_name)
+
+    def movimento_reaberto_entrega(movimento_id: int) -> bool:
+        return bool(cache_get(f"movimento_reaberto_entrega_{int(movimento_id)}", False))
+
+    def marcar_movimento_alterado_pos_reabertura(movimento_id: int, registrado: bool = True):
+        cache_name = f"movimento_alterado_pos_reabertura_{int(movimento_id)}"
+        if registrado:
+            cache_set(cache_name, True)
+        else:
+            cache_delete(cache_name)
+
+    def movimento_alterado_pos_reabertura(movimento_id: int) -> bool:
+        return bool(cache_get(f"movimento_alterado_pos_reabertura_{int(movimento_id)}", False))
+
+    def limpar_estado_reabertura_movimento(movimento_id: int):
+        marcar_movimento_reaberto_entrega(movimento_id, False)
+        marcar_movimento_alterado_pos_reabertura(movimento_id, False)
+
+    EVENTO_PEDIDO_ALTERADO_REABERTURA = "Pedido alterado após reabertura"
+    EVENTO_ENTREGA_FINALIZADA_REABERTURA = "Entrega finalizada após reabertura"
+
+    def registrar_evento_movimento_seguro(
+        movimento_id: int,
+        evento: str,
+        tipo_evento: str,
+        detalhes: str | None = None,
+    ) -> bool:
+        try:
+            res = registrar_evento_movimento(
+                int(movimento_id),
+                evento,
+                usuario,
+                tipo_evento=tipo_evento,
+                detalhes=detalhes,
+            )
+            if repo.is_offline_queued(res):
+                avisar_offline_profissional()
+            return True
+        except Exception as ex:
+            toast(f"Movimento atualizado, mas não foi possível registrar o histórico: {ex}", error=True)
+            return False
+
+    def registrar_evento_reabertura_movimento(
+        movimento_id: int,
+        evento: str,
+        tipo_evento: str = "PEDIDO_EDITADO",
+        detalhes: str | None = None,
+    ) -> bool:
+        return registrar_evento_movimento_seguro(
+            movimento_id,
+            evento,
+            tipo_evento,
+            detalhes,
+        )
+
+    def registrar_alteracao_apos_reabertura(movimento_id: int):
+        mid = int(movimento_id)
+        if not movimento_reaberto_entrega(mid):
+            return
+        if movimento_alterado_pos_reabertura(mid):
+            return
+        if registrar_evento_reabertura_movimento(
+            mid,
+            EVENTO_PEDIDO_ALTERADO_REABERTURA,
+            "PEDIDO_EDITADO",
+            "Pedido alterado apos reabertura.",
+        ):
+            marcar_movimento_alterado_pos_reabertura(mid, True)
+
+    def registrar_finalizacao_apos_reabertura(movimento_id: int):
+        mid = int(movimento_id)
+        if not movimento_reaberto_entrega(mid):
+            return
+        limpar_estado_reabertura_movimento(mid)
 
     def limpar_cache_movimento_finalizado(movimento_id):
         try:
@@ -1665,6 +1751,7 @@ def main(page: ft.Page):
         can_reveal_password=True,
         autofocus=True,
     )
+    usuario_editando_id = {"id": None}
 
     def fechar_reset_senha(e=None):
         dlg_reset_senha.open = False
@@ -1760,8 +1847,13 @@ def main(page: ft.Page):
             return
 
         for u in usuarios:
+            uid = int(u.get("id") or 0)
             ativo = u["ativo"] == 1
-            travar_admin = u["username"] == "admin"
+            username = u.get("username") or ""
+            role_atual = (u.get("role") or "SUPERVISOR").strip().upper()
+            status_atual = "Ativo" if ativo else "Inativo"
+            travar_admin = username == "admin"
+            editando = usuario_editando_id.get("id") == uid
 
             def make_toggle(uid: int):
                 def _toggle(e):
@@ -1781,6 +1873,169 @@ def main(page: ft.Page):
                     abrir_reset_senha(uid, username)
                 return _reset
 
+            def make_editar(uid: int, username: str):
+                def _editar(e):
+                    if not is_admin():
+                        toast("Somente ADMIN pode editar usuários.", error=True)
+                        return
+                    if username == "admin":
+                        toast("Não é permitido editar o admin padrão.", error=True)
+                        return
+                    usuario_editando_id["id"] = uid
+                    render_usuarios()
+                return _editar
+
+            def make_cancelar_edicao():
+                def _cancelar(e):
+                    usuario_editando_id["id"] = None
+                    render_usuarios()
+                return _cancelar
+
+            def make_salvar_edicao(uid: int, username: str, role_atual: str, nome_field, perfil_dropdown):
+                def _salvar(e):
+                    if not is_admin():
+                        toast("Somente ADMIN pode editar usuários.", error=True)
+                        return
+                    if username == "admin":
+                        toast("Não é permitido editar o admin padrão.", error=True)
+                        return
+
+                    novo_username = (nome_field.value or "").strip()
+                    novo_role = (perfil_dropdown.value or "").strip().upper()
+                    if not novo_username:
+                        toast("Informe o nome do usuário.", error=True)
+                        return
+                    if novo_role not in ("ADMIN", "SUPERVISOR", "JARDINEIRO"):
+                        toast("Selecione um perfil válido.", error=True)
+                        return
+
+                    nome_alterado = novo_username != username
+                    perfil_alterado = novo_role != role_atual
+                    if not nome_alterado and not perfil_alterado:
+                        usuario_editando_id["id"] = None
+                        toast("Nenhuma alteração feita.")
+                        render_usuarios()
+                        return
+
+                    try:
+                        offline = False
+                        if nome_alterado:
+                            res = alterar_nome_usuario(uid, novo_username, usuario)
+                            offline = repo.is_offline_queued(res) or offline
+                        if perfil_alterado:
+                            res = alterar_tipo_usuario(uid, novo_role, usuario)
+                            offline = repo.is_offline_queued(res) or offline
+
+                        cache_delete("usuarios_lista")
+                        usuario_editando_id["id"] = None
+                        if not offline and int(usuario.get("id") or 0) == int(uid):
+                            if nome_alterado:
+                                usuario["username"] = novo_username
+                            if perfil_alterado:
+                                usuario["role"] = novo_role
+
+                        if offline:
+                            avisar_offline_profissional()
+                        else:
+                            partes = []
+                            if nome_alterado:
+                                partes.append("nome")
+                            if perfil_alterado:
+                                partes.append("perfil")
+                            toast(f"Usuário atualizado: {', '.join(partes)}.")
+                        render_usuarios()
+                    except Exception as ex:
+                        toast(str(ex), error=True)
+                return _salvar
+
+            if editando:
+                nome_usuario_field = ft.TextField(
+                    label="Nome",
+                    value=username,
+                    disabled=travar_admin,
+                    col={"xs": 12, "md": 7},
+                )
+                perfil_dropdown = ft.Dropdown(
+                    label="Perfil",
+                    value=role_atual,
+                    disabled=travar_admin,
+                    options=[
+                        ft.dropdown.Option("ADMIN"),
+                        ft.dropdown.Option("SUPERVISOR"),
+                        ft.dropdown.Option("JARDINEIRO"),
+                    ],
+                    col={"xs": 12, "md": 5},
+                )
+                themed_input_style(nome_usuario_field)
+                themed_input_style(perfil_dropdown)
+
+                controles_usuario = ft.Column(
+                    [
+                        ft.ResponsiveRow(
+                            [nome_usuario_field, perfil_dropdown],
+                            spacing=8,
+                            run_spacing=8,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        ft.Row(
+                            [
+                                ft.Button(
+                                    "Salvar",
+                                    icon=ft.Icons.SAVE,
+                                    disabled=travar_admin,
+                                    on_click=make_salvar_edicao(
+                                        uid,
+                                        username,
+                                        role_atual,
+                                        nome_usuario_field,
+                                        perfil_dropdown,
+                                    ),
+                                    style=estilo_botao_form,
+                                ),
+                                ft.TextButton(
+                                    "Cancelar",
+                                    icon=ft.Icons.CLOSE,
+                                    on_click=make_cancelar_edicao(),
+                                ),
+                            ],
+                            alignment=ft.MainAxisAlignment.END,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            spacing=8,
+                            wrap=True,
+                        ),
+                    ],
+                    spacing=8,
+                    col=usuario_acoes_col,
+                )
+            else:
+                controles_usuario = ft.Row(
+                    [
+                        ft.Switch(
+                            label=status_atual,
+                            value=ativo,
+                            disabled=travar_admin,
+                            on_change=make_toggle(uid),
+                        ),
+                        ft.TextButton(
+                            "Redefinir senha",
+                            icon=ft.Icons.KEY,
+                            disabled=travar_admin,
+                            on_click=make_reset(uid, username),
+                        ),
+                        ft.IconButton(
+                            icon=ft.Icons.EDIT,
+                            tooltip="Editar usuário",
+                            disabled=travar_admin,
+                            on_click=make_editar(uid, username),
+                        ),
+                    ],
+                    alignment=ft.MainAxisAlignment.END,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=8,
+                    wrap=True,
+                    col=usuario_acoes_col,
+                )
+
             usuarios_list.controls.append(
                 ft.Container(
                     padding=12,
@@ -1797,21 +2052,14 @@ def main(page: ft.Page):
                                         overflow=ft.TextOverflow.ELLIPSIS,
                                     ),
                                     ft.Text(
-                                        f"Role: {u['role']}",
+                                        f"Perfil atual: {role_atual}",
                                         size=12,
                                         color=ft.Colors.GREY_600,
                                         max_lines=1,
                                         overflow=ft.TextOverflow.ELLIPSIS,
                                     ),
                                     ft.Text(
-                                        "Senha atual protegida. Se esquecer, use 'Redefinir senha'.",
-                                        size=11,
-                                        color=ft.Colors.GREY_600,
-                                        max_lines=2,
-                                        overflow=ft.TextOverflow.ELLIPSIS,
-                                    ),
-                                    ft.Text(
-                                        f"Criado em: {u.get('criado_em') or '-'}",
+                                        f"Status: {status_atual}",
                                         size=11,
                                         color=ft.Colors.GREY_600,
                                         max_lines=1,
@@ -1821,27 +2069,7 @@ def main(page: ft.Page):
                                 col=usuario_info_col,
                                 spacing=2,
                             ),
-                            ft.Row(
-                                [
-                                    ft.Switch(
-                                        label="Ativo",
-                                        value=ativo,
-                                        disabled=travar_admin,
-                                        on_change=make_toggle(u["id"]),
-                                    ),
-                                    ft.TextButton(
-                                        "Redefinir senha",
-                                        icon=ft.Icons.KEY,
-                                        disabled=travar_admin,
-                                        on_click=make_reset(u["id"], u["username"]),
-                                    ),
-                                ],
-                                alignment=ft.MainAxisAlignment.END,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                spacing=8,
-                                wrap=True,
-                                col=usuario_acoes_col,
-                            ),
+                            controles_usuario,
                         ],
                         spacing=8,
                         run_spacing=8,
@@ -2945,7 +3173,7 @@ def main(page: ft.Page):
         [
             ft.Text("Solicitações", size=22, weight="bold", max_lines=1),
             ft.Text(
-                "Use 'Detalhes' para revisar os itens. Depois aprove ou cancele o pedido e registre a orientacao no campo de texto da acao escolhida.",
+                "Use 'Detalhes' para revisar os itens. Ao aprovar, o pedido vira uma entrega e a auditoria registra quem aprovou.",
                 size=12,
                 color=ft.Colors.GREY_700,
                 max_lines=4,
@@ -2959,7 +3187,11 @@ def main(page: ft.Page):
     # VIEW: Coleta (Check-out)
     # ============================================================
     coleta_title = ft.Text("Entrega", size=22, weight="bold")
-    coleta_info = ft.Text("Inicie uma entrega e marque as quantidades recebidas.", size=12, color=ft.Colors.GREY_700)
+    coleta_info = ft.Text(
+        "Inicie ou edite uma entrega, pesquise ferramentas e confirme em 'Encerrar entrega'.",
+        size=12,
+        color=ft.Colors.GREY_700,
+    )
 
     jardineiro_nome = ft.TextField(label="Nome do jardineiro", hint_text="Ex: João", expand=True)
     btn_iniciar = ft.Button("Iniciar entrega", icon=ft.Icons.PLAY_ARROW)
@@ -2969,12 +3201,27 @@ def main(page: ft.Page):
     coleta_movimento_id = {"id": None, "modo": None}
     qtd_map = {}
     ferramentas_coleta_list = ft.Column(spacing=8)
+    busca_coleta_state = {"texto_aplicado": ""}
+    busca_coleta_input_col = {"xs": 12, "sm": 12, "md": 8}
+    busca_coleta_botao_col = {"xs": 12, "sm": 6, "md": 2}
 
     busca_coleta = ft.TextField(
         label="Pesquisar ferramenta",
-        hint_text="Digite o nome da ferramenta",
+        hint_text="Digite e clique em Pesquisar",
         prefix_icon=ft.Icons.SEARCH,
-        expand=True,
+        col=busca_coleta_input_col,
+    )
+    btn_pesquisar_coleta = ft.Button(
+        "Pesquisar",
+        icon=ft.Icons.SEARCH,
+        style=estilo_botao_form,
+        col=busca_coleta_botao_col,
+    )
+    btn_limpar_busca_coleta = ft.TextButton(
+        "Limpar",
+        icon=ft.Icons.CLEAR_ALL,
+        style=estilo_botao_form,
+        col=busca_coleta_botao_col,
     )
 
     def carregar_qtds_do_banco(movimento_id: int):
@@ -2986,6 +3233,7 @@ def main(page: ft.Page):
     def limpar_estado_coleta(status_msg: str = ""):
         coleta_movimento_id["id"] = None
         coleta_movimento_id["modo"] = None
+        coleta_movimento_id["editando_pedido"] = False
         qtd_map.clear()
         jardineiro_nome.value = ""
         status_coleta.value = status_msg
@@ -3001,6 +3249,11 @@ def main(page: ft.Page):
                 "supervisor_nome": usuario["username"],
                 "itens": {int(fid): int(qtd) for fid, qtd in itens.items() if int(qtd) > 0},
                 "dt_coleta_local": atual.get("dt_coleta_local") or agora_local_iso(),
+                "evento_after_itens": {
+                    "tipo_evento": "ENTREGA_FINALIZADA",
+                    "evento": "Entrega finalizada",
+                    "detalhes": "Entrega inicial finalizada offline e sincronizada depois.",
+                },
             }
         )
         salvar_movimento_offline_local(atual)
@@ -3013,7 +3266,7 @@ def main(page: ft.Page):
         except Exception:
             ferramentas = []
 
-        texto_busca = (busca_coleta.value or "").strip().lower()
+        texto_busca = (busca_coleta_state.get("texto_aplicado") or "").strip().lower()
         if texto_busca:
             ferramentas = [
                 f for f in ferramentas
@@ -3152,7 +3405,18 @@ def main(page: ft.Page):
 
         page.update()
 
-    busca_coleta.on_change = lambda e: render_lista_ferramentas_coleta()
+    def aplicar_busca_coleta(e=None):
+        busca_coleta_state["texto_aplicado"] = (busca_coleta.value or "").strip()
+        render_lista_ferramentas_coleta()
+
+    def limpar_busca_coleta(e=None):
+        busca_coleta.value = ""
+        busca_coleta_state["texto_aplicado"] = ""
+        render_lista_ferramentas_coleta()
+
+    btn_pesquisar_coleta.on_click = aplicar_busca_coleta
+    btn_limpar_busca_coleta.on_click = limpar_busca_coleta
+    busca_coleta.on_submit = aplicar_busca_coleta
 
     btn_encerrar = ft.Button("Encerrar entrega", icon=ft.Icons.CHECK, disabled=True)
 
@@ -3192,6 +3456,7 @@ def main(page: ft.Page):
                 )
                 coleta_movimento_id["id"] = gerar_local_movimento_id()
                 coleta_movimento_id["modo"] = "offline_draft"
+                coleta_movimento_id["editando_pedido"] = False
                 btn_encerrar.disabled = False
                 qtd_map.clear()
                 status_coleta.value = f"Entrega offline preparada para: {nome}"
@@ -3202,6 +3467,7 @@ def main(page: ft.Page):
 
             coleta_movimento_id["id"] = mid
             coleta_movimento_id["modo"] = "server"
+            coleta_movimento_id["editando_pedido"] = False
             btn_encerrar.disabled = False
 
             qtd_map.clear()
@@ -3262,6 +3528,11 @@ def main(page: ft.Page):
                         "kind": "movimento_set_itens",
                         "movimento_id": int(mid),
                         "itens": itens_atuais,
+                        "evento_after_itens": {
+                            "tipo_evento": "ENTREGA_FINALIZADA",
+                            "evento": "Entrega finalizada",
+                            "detalhes": "Entrega inicial finalizada apos sincronizacao offline.",
+                        },
                     },
                     replace_predicate=lambda item: (
                         item_kind(item) == "movimento_set_itens"
@@ -3299,6 +3570,7 @@ def main(page: ft.Page):
 
             itens_atuais = normalizar_mapa_int(qtd_map)
             nome_jardineiro_atual = (jardineiro_nome.value or "").strip()
+            pedido_editado_confirmado = bool(coleta_movimento_id.get("editando_pedido")) and not movimento_reaberto_entrega(int(mid))
             if not any(int(qtd) > 0 for qtd in itens_atuais.values()):
                 toast("Não dá pra encerrar sem marcar ao menos 1 ferramenta.", error=True)
                 return
@@ -3343,6 +3615,14 @@ def main(page: ft.Page):
                 )
                 cache_movimento_snapshot(int(mid), nome_jardineiro_atual, usuario["username"], itens_atuais)
                 marcar_movimento_liberado_para_coleta(int(mid), True)
+                registrar_alteracao_apos_reabertura(int(mid))
+                if pedido_editado_confirmado:
+                    registrar_evento_movimento_seguro(
+                        int(mid),
+                        "Pedido editado",
+                        "PEDIDO_EDITADO",
+                        "Pedido editado na aba Entr. e salvo offline para sincronizacao.",
+                    )
                 limpar_estado_coleta("Entrega salva offline. Sincronize para concluir no servidor.")
                 render_dropdown_abertos()
                 render_dropdown_entrega_abertos()
@@ -3353,6 +3633,20 @@ def main(page: ft.Page):
 
             cache_movimento_snapshot(int(mid), nome_jardineiro_atual, usuario["username"], itens_atuais)
             marcar_movimento_liberado_para_coleta(int(mid), True)
+            registrar_alteracao_apos_reabertura(int(mid))
+            if pedido_editado_confirmado:
+                registrar_evento_movimento_seguro(
+                    int(mid),
+                    "Pedido editado",
+                    "PEDIDO_EDITADO",
+                    "Pedido editado na aba Entr.",
+                )
+            registrar_evento_movimento_seguro(
+                int(mid),
+                "Entrega finalizada",
+                "ENTREGA_FINALIZADA",
+                "Entrega inicial finalizada e liberada para coleta/devolucao.",
+            )
             limpar_estado_coleta("Entrega encerrada. Vá para a aba Coleta.")
             render_dropdown_abertos()
             render_dropdown_entrega_abertos()
@@ -3364,8 +3658,21 @@ def main(page: ft.Page):
 
     btn_encerrar.on_click = on_encerrar_coleta
 
-    dropdown_abertos = ft.Dropdown(label="Retomar entrega aberta", expand=True)
-    btn_retomar = ft.Button("Carregar", icon=ft.Icons.DOWNLOAD)
+    dropdown_abertos = ft.Dropdown(
+        label="Retomar entrega aberta",
+        expand=True,
+        col={"xs": 12, "md": 6},
+    )
+    btn_retomar = ft.Button(
+        "Carregar",
+        icon=ft.Icons.DOWNLOAD,
+        col={"xs": 12, "sm": 6, "md": 3},
+    )
+    btn_editar_pedido = ft.Button(
+        "Editar Pedido",
+        icon=ft.Icons.EDIT,
+        col={"xs": 12, "sm": 6, "md": 3},
+    )
 
     def render_dropdown_abertos():
         try:
@@ -3399,6 +3706,7 @@ def main(page: ft.Page):
             mid = int(dropdown_abertos.value)
             coleta_movimento_id["id"] = mid
             coleta_movimento_id["modo"] = "server"
+            coleta_movimento_id["editando_pedido"] = getattr(e, "control", None) == btn_editar_pedido
             btn_encerrar.disabled = False
 
             try:
@@ -3420,6 +3728,7 @@ def main(page: ft.Page):
             toast(str(ex), error=True)
 
     btn_retomar.on_click = on_retomar
+    btn_editar_pedido.on_click = on_retomar
 
     def render_coleta():
         render_dropdown_abertos()
@@ -3430,13 +3739,23 @@ def main(page: ft.Page):
             coleta_title,
             coleta_info,
             ft.Divider(),
-            ft.Row([dropdown_abertos, btn_retomar]),
+            ft.ResponsiveRow(
+                [dropdown_abertos, btn_retomar, btn_editar_pedido],
+                spacing=8,
+                run_spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
             ft.Row([jardineiro_nome, btn_iniciar]),
             status_coleta,
             ft.Divider(),
             ft.Row([btn_encerrar]),
             ft.Divider(),
-            busca_coleta,
+            ft.ResponsiveRow(
+                [busca_coleta, btn_pesquisar_coleta, btn_limpar_busca_coleta],
+                spacing=8,
+                run_spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
             ft.Text("Ferramentas (quantidade entregue)", weight="bold"),
             ferramentas_coleta_list,
         ],
@@ -3446,7 +3765,11 @@ def main(page: ft.Page):
     # VIEW: Entrega (Check-in)
     # ============================================================
     entrega_title = ft.Text("Coleta", size=22, weight="bold")
-    entrega_info = ft.Text("Selecione uma entrega aberta e marque o que foi devolvido.", size=12, color=ft.Colors.GREY_700)
+    entrega_info = ft.Text(
+        "Carregue a entrega, marque a devolução, salve/finalize ou reabra o pedido quando precisar editar.",
+        size=12,
+        color=ft.Colors.GREY_700,
+    )
 
     entrega_status = ft.Text("", color=ft.Colors.GREY_700)
     entrega_list = ft.Column(spacing=8)
@@ -3454,6 +3777,7 @@ def main(page: ft.Page):
     btn_salvar_entrega = ft.Button("Salvar Coleta", icon=ft.Icons.SAVE, disabled=True)
     obs_entrega = ft.TextField(label="Observação (opcional)", multiline=True, min_lines=2, max_lines=4)
     btn_finalizar = ft.Button("Finalizar", icon=ft.Icons.CHECK, disabled=True)
+    btn_reabrir_entrega = ft.Button("Reabrir Entrega", icon=ft.Icons.UNDO, disabled=True)
 
     entrega_movimento_id = {"id": None, "modo": None}
     entrega_qtd_map = {}
@@ -3465,6 +3789,7 @@ def main(page: ft.Page):
         dropdown_entrega_abertos.value = None
         btn_salvar_entrega.disabled = True
         btn_finalizar.disabled = True
+        btn_reabrir_entrega.disabled = True
         obs_entrega.value = ""
         entrega_status.value = status_msg
 
@@ -3591,6 +3916,7 @@ def main(page: ft.Page):
         obs_entrega.value = ""
         btn_salvar_entrega.disabled = True
         btn_finalizar.disabled = True
+        btn_reabrir_entrega.disabled = True
         dropdown_entrega_abertos.value = None
         dropdown_entrega_abertos.options = []
 
@@ -3606,6 +3932,7 @@ def main(page: ft.Page):
             obs_entrega.value = ""
             btn_salvar_entrega.disabled = True
             btn_finalizar.disabled = True
+            btn_reabrir_entrega.disabled = True
             render_lista_entrega()
             page.update()
             return
@@ -3633,6 +3960,7 @@ def main(page: ft.Page):
 
             btn_salvar_entrega.disabled = False
             btn_finalizar.disabled = False
+            btn_reabrir_entrega.disabled = True
             render_lista_entrega()
             page.update()
             return
@@ -3667,6 +3995,7 @@ def main(page: ft.Page):
 
         btn_salvar_entrega.disabled = False
         btn_finalizar.disabled = False
+        btn_reabrir_entrega.disabled = False
         render_lista_entrega()
         page.update()
 
@@ -3677,6 +4006,65 @@ def main(page: ft.Page):
         carregar_entrega_value(dropdown_entrega_abertos.value)
 
     btn_carregar_entrega.on_click = on_btn_carregar_entrega
+
+    def on_reabrir_entrega(e):
+        try:
+            mid = entrega_movimento_id["id"]
+            if not mid:
+                toast("Nenhuma coleta carregada para reabrir.", error=True)
+                return
+            if entrega_movimento_id.get("modo") != "server":
+                toast("Sincronize essa entrega antes de reabrir.", error=True)
+                return
+
+            res = reabrir_entrega(int(mid), usuario)
+            if repo.is_offline_queued(res):
+                toast("Sem conexão para reabrir agora. Tente novamente com internet.", error=True)
+                return
+
+            marcar_movimento_liberado_para_coleta(int(mid), False)
+            marcar_movimento_reaberto_entrega(int(mid), True)
+            marcar_movimento_alterado_pos_reabertura(int(mid), False)
+            limpar_cache_movimento_finalizado(int(mid))
+            movimentos_cache = cache_get("movimentos_abertos", [])
+            if isinstance(movimentos_cache, list):
+                movimentos_cache = [
+                    mv for mv in movimentos_cache
+                    if int(mv.get("id") or 0) != int(mid)
+                ]
+                movimentos_cache.insert(
+                    0,
+                    {
+                        "id": int(mid),
+                        "jardineiro_nome": res.get("jardineiro_nome") or "-",
+                        "dt_coleta": res.get("dt_coleta"),
+                        "supervisor_nome": res.get("supervisor_nome") or usuario["username"],
+                    },
+                )
+                cache_set("movimentos_abertos", movimentos_cache)
+
+            entrega_movimento_id["id"] = None
+            entrega_movimento_id["modo"] = None
+            entrega_qtd_map.clear()
+            dropdown_entrega_abertos.value = None
+            btn_salvar_entrega.disabled = True
+            btn_finalizar.disabled = True
+            btn_reabrir_entrega.disabled = True
+            obs_entrega.value = ""
+            entrega_status.value = "Entrega reaberta. Abra Entr. para editar o pedido."
+
+            render_dropdown_abertos()
+            if any(str(opt.key) == str(mid) for opt in dropdown_abertos.options):
+                dropdown_abertos.value = str(mid)
+            render_dropdown_entrega_abertos()
+            render_lista_entrega()
+            render_lista_ferramentas_coleta()
+            toast("Entrega reaberta. O pedido voltou para Entr.")
+            page.update()
+        except Exception as ex:
+            toast(str(ex), error=True)
+
+    btn_reabrir_entrega.on_click = on_reabrir_entrega
 
     def render_dropdown_entrega_abertos():
         try:
@@ -3980,6 +4368,7 @@ def main(page: ft.Page):
                         and int(item.get("movimento_id") or 0) == int(mid)
                     ),
                 )
+                registrar_finalizacao_apos_reabertura(int(mid))
                 limpar_cache_movimento_finalizado(mid)
                 marcar_movimento_liberado_para_coleta(int(mid), False)
                 limpar_telas_fluxo_completo("Finalização salva offline. Sincronize para concluir no servidor.")
@@ -4008,6 +4397,7 @@ def main(page: ft.Page):
                         and int(item.get("movimento_id") or 0) == int(mid)
                     ),
                 )
+                registrar_finalizacao_apos_reabertura(int(mid))
                 limpar_cache_movimento_finalizado(mid)
                 marcar_movimento_liberado_para_coleta(int(mid), False)
                 limpar_telas_fluxo_completo("Finalização salva offline. Sincronize para concluir no servidor.")
@@ -4030,6 +4420,7 @@ def main(page: ft.Page):
                 toast("Finalizado: PENDENTE", error=True)
                 entrega_status.value = f"Finalizado: PENDENTE (faltando: {nomes})"
 
+            registrar_finalizacao_apos_reabertura(int(mid))
             limpar_cache_movimento_finalizado(mid)
             marcar_movimento_liberado_para_coleta(int(mid), False)
             limpar_telas_fluxo_completo("Coleta finalizada com sucesso.")
@@ -4052,7 +4443,7 @@ def main(page: ft.Page):
             ft.Row([dropdown_entrega_abertos, btn_carregar_entrega]),
             entrega_status,
             ft.Divider(),
-            ft.Row([btn_salvar_entrega, btn_finalizar]),
+            ft.Row([btn_salvar_entrega, btn_finalizar, btn_reabrir_entrega]),
             obs_entrega,
             ft.Divider(),
             ft.Text("Itens da entrega (marque o que foi coletado/devolvido)", weight="bold"),
@@ -4076,7 +4467,7 @@ def main(page: ft.Page):
 
     historico_title = ft.Text("Histórico", size=22, weight="bold", max_lines=1)
     historico_info = ft.Text(
-        "Aqui aparecem os checklists já finalizadas (OK ou PENDENTE). Toque em um item para ver detalhes.",
+        "Aqui aparecem checklists finalizados. Toque em um item para ver detalhes e auditoria do movimento.",
         size=12,
         color=ft.Colors.GREY_700,
         max_lines=4,
@@ -4422,6 +4813,72 @@ def main(page: ft.Page):
         movimentos.sort(key=lambda mv: str(mv.get("dt_entrega") or mv.get("dt_coleta") or ""), reverse=True)
         return movimentos
 
+    EVENTOS_MOVIMENTO_LABELS = {
+        "SOLICITACAO_CRIADA": "Solicitação criada",
+        "SOLICITACAO_APROVADA": "Solicitação aprovada",
+        "ENTREGA_INICIADA": "Entrega iniciada",
+        "ENTREGA_FINALIZADA": "Entrega finalizada",
+        "COLETA_INICIADA": "Coleta iniciada",
+        "COLETA_FINALIZADA": "Coleta finalizada",
+        "PEDIDO_REABERTO": "Pedido reaberto",
+        "PEDIDO_EDITADO": "Pedido editado",
+        "REGULARIZACAO_ITEM": "Regularização de item",
+    }
+
+    def adicionar_auditoria_movimento(movimento_id: int | None, offline: bool = False):
+        det_list.controls.append(ft.Divider())
+        det_list.controls.append(ft.Text("Auditoria", weight="bold"))
+
+        if offline:
+            det_list.controls.append(
+                ft.Text(
+                    "Eventos serão exibidos depois que este registro for sincronizado.",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                )
+            )
+            return
+
+        try:
+            eventos = listar_eventos_movimento(int(movimento_id), usuario)
+        except Exception as ex:
+            det_list.controls.append(
+                ft.Text(
+                    f"Não foi possível carregar os eventos do movimento: {ex}",
+                    size=12,
+                    color=ft.Colors.RED_400,
+                )
+            )
+            return
+
+        if not eventos:
+            det_list.controls.append(
+                ft.Text(
+                    "Sem eventos estruturados para este movimento antigo.",
+                    size=12,
+                    color=ft.Colors.GREY_600,
+                )
+            )
+            return
+
+        for evento in eventos:
+            tipo = (evento.get("tipo_evento") or "").upper()
+            label = EVENTOS_MOVIMENTO_LABELS.get(tipo, tipo or "Evento")
+            quando = formatar_data_br(evento.get("criado_em")) or "-"
+            usuario_evento = evento.get("usuario_nome") or "-"
+            detalhes = (evento.get("detalhes") or "").strip()
+            texto = f"{quando} — {label} por {usuario_evento}"
+            if detalhes:
+                texto = f"{texto}. {detalhes}"
+            det_list.controls.append(
+                ft.Text(
+                    texto,
+                    size=12,
+                    color=ft.Colors.GREY_700,
+                    selectable=True,
+                )
+            )
+
     def abrir_detalhe_movimento(mv: dict):
         try:
             det_list.controls.clear()
@@ -4503,6 +4960,7 @@ def main(page: ft.Page):
                             )
                         )
 
+                adicionar_auditoria_movimento(None, offline=True)
                 dlg_det.open = True
                 page.update()
                 return
@@ -4654,6 +5112,7 @@ def main(page: ft.Page):
                         )
                     )
 
+            adicionar_auditoria_movimento(mv_id)
             dlg_det.open = True
             page.update()
 
@@ -5020,13 +5479,13 @@ def main(page: ft.Page):
 
         if em_historico_solicitacoes:
             historico_info.value = (
-                "Aqui aparecem as solicitacoes ja analisadas. Use a busca por nome para localizar mais rapido. Pendentes continuam na aba de solicitacoes."
+                "Aqui aparecem solicitacoes ja analisadas. Para ver a auditoria do checklist criado, abra o movimento em Checklists concluidos."
             )
             render_historico_solicitacoes_admin(recarregar=recarregar)
             return
 
         historico_info.value = (
-            "Aqui aparecem os checklists já finalizados (OK ou PENDENTE). Toque em um item para ver detalhes."
+            "Aqui aparecem checklists finalizados. Toque em um item para ver detalhes, itens e Auditoria."
         )
 
         if recarregar or not historico_state["carregado"]:
@@ -5237,41 +5696,70 @@ def main(page: ft.Page):
         "usuarios": [
             "👤 Usuários (somente ADMIN)",
             "",
-            "1) Digite um usuário (ex: supervisor1)",
-            "2) Digite uma senha (mín. 4 caracteres)",
-            "3) Escolha o tipo de acesso (SUPERVISOR, ADMIN ou JARDINEIRO)",
-            "4) Clique em 'Criar usuário'",
-            "5) Se alguém esquecer a senha, clique em 'Redefinir senha' e informe uma nova senha",
-            "6) Para bloquear/liberar alguém, use o switch 'Ativo'",
-            "Obs: a senha atual não aparece na lista por segurança",
-            "Obs: o usuário padrão 'admin' com senha 1234 é protegido por segurança",
-            "Obs: o usuário 'admin' não pode ser desativado nem ter a senha alterada",
+            "Criar usuário:",
+            "1) Digite um usuário (ex: supervisor1).",
+            "2) Digite uma senha com no mínimo 4 caracteres.",
+            "3) Escolha o tipo de acesso: ADMIN, SUPERVISOR ou JARDINEIRO.",
+            "4) Clique em 'Criar usuário'.",
+            "",
+            "Editar usuário existente:",
+            "1) Na lista, cada card mostra nome, perfil atual, status, senha e lápis.",
+            "2) Clique no lápis para abrir o modo edição daquele usuário.",
+            "3) Altere nome e/ou perfil.",
+            "4) Clique em 'Salvar' para confirmar ou 'Cancelar' para descartar.",
+            "5) O campo de perfil fica escondido até clicar no lápis para evitar troca acidental.",
+            "",
+            "Senha e status:",
+            "1) Use 'Redefinir senha' apenas quando precisar trocar a senha de recuperação.",
+            "2) Use o switch 'Ativo/Inativo' para bloquear ou liberar login.",
+            "",
+            "Proteção:",
+            "1) Apenas ADMIN gerencia usuários.",
+            "2) O usuário padrão 'admin' é protegido e não pode ser editado, desativado ou ter senha alterada.",
         ],
         "coleta": [
             "🚚 Entrega",
             "",
-            "1) Digite o nome do jardineiro",
-            "2) Clique em 'Iniciar entrega'",
-            "3) Ajuste as quantidades entregues (+ / -)",
-            "4) Clique em 'Encerrar entrega'",
-            "5) O sistema não deixa entregar acima do disponivel em estoque",
-            "6) Um jardineiro não pode abrir outra entrega sem fechar a atual",
+            "Entrega nova:",
+            "1) Digite o nome do jardineiro.",
+            "2) Clique em 'Iniciar entrega'.",
+            "3) Pesquise a ferramenta digitando o nome e clicando em 'Pesquisar'.",
+            "4) Ajuste as quantidades entregues (+ / -).",
+            "5) Clique em 'Encerrar entrega' para confirmar a entrega.",
+            "6) A auditoria registra quem iniciou e quem finalizou a entrega.",
+            "",
+            "Regras:",
+            "1) O sistema não deixa entregar acima do disponível em estoque.",
+            "2) Um jardineiro não pode abrir outra entrega sem fechar a atual.",
             "",
             "Retomar entrega:",
-            "1) Selecione a entrega no dropdown",
-            "2) Clique em 'Carregar'",
+            "1) Selecione a entrega no dropdown.",
+            "2) Clique em 'Carregar' para continuar a marcação.",
+            "",
+            "Editar pedido:",
+            "1) Use 'Editar Pedido' para alterar ferramentas de uma entrega já aberta.",
+            "2) Depois de ajustar, clique em 'Encerrar entrega' para salvar.",
+            "3) Quando for uma edição real, o histórico registra 'Pedido editado'.",
         ],
         "entrega": [
             "📦 Coleta",
             "",
-            "1) Selecione a entrega aberta no dropdown",
-            "2) Clique em 'Carregar'",
-            "3) Ajuste as quantidades coletadas/devolvidas (+ / -)",
-            "4) Se devolver menos do que pegou, a justificativa é obrigatória",
-            "5) Clique em 'Salvar coleta' ou 'Finalizar'",
-            "6) Quando houver falta, um alerta é gerado para os administradores",
+            "Coleta/devolução:",
+            "1) Selecione a entrega aberta no dropdown.",
+            "2) Clique em 'Carregar'.",
+            "3) Ajuste as quantidades coletadas/devolvidas (+ / -).",
+            "4) Clique em 'Salvar Coleta' para salvar uma devolução parcial.",
+            "5) Clique em 'Finalizar' para fechar o checklist.",
+            "6) A auditoria registra quem iniciou/salvou a coleta e quem finalizou.",
             "",
-            "Dica: 'Salvar coleta' salva parcial; 'Finalizar' fecha o checklist.",
+            "Pendência:",
+            "1) Se devolver menos do que pegou, informe a observação/justificativa.",
+            "2) Quando houver falta, um alerta é gerado para os administradores.",
+            "",
+            "Reabrir entrega:",
+            "1) Use 'Reabrir Entrega' quando o pedido precisar voltar para Entr.",
+            "2) O mesmo movimento volta para edição, sem criar nova solicitação ou novo ID.",
+            "3) Depois de editar em Entr., encerre novamente para voltar para Col.",
         ],
         "historico": [
             "📜 Histórico",
@@ -5329,7 +5817,7 @@ def main(page: ft.Page):
         ],
         "usuarios": [
             "Offline / Sync:",
-            "1) Se a internet cair ao criar usuário ou alterar 'Ativo', a ação pode ficar pendente no aparelho.",
+            "1) Se a internet cair ao criar usuário, editar perfil/nome ou alterar 'Ativo', a ação pode ficar pendente no aparelho.",
             "2) O número vermelho ao lado de 'Sync' mostra quantas pendências offline existem.",
             "3) Quando a internet voltar, toque em 'Sync' para enviar as alterações.",
             "4) Redefinição de senha precisa internet na hora para valer no login.",
@@ -5343,6 +5831,7 @@ def main(page: ft.Page):
             "3) Quando a internet voltar, toque em 'Sync' para enviar a entrega ao servidor.",
             "4) Se você fechar e abrir o app, a pendência continua guardada para sincronizar depois.",
             "5) Depois do sync, a entrega segue normalmente para a próxima etapa.",
+            "6) Eventos de auditoria da entrega offline aparecem no histórico depois da sincronização.",
         ],
         "entrega": [
             "Offline / Sync:",
@@ -5351,6 +5840,7 @@ def main(page: ft.Page):
             "3) Quando a internet voltar, toque em 'Sync' para mandar a coleta ou a finalização.",
             "4) Se você finalizou offline, o fechamento no servidor acontece só depois do sync.",
             "5) Se ainda restar pendência depois do primeiro toque, toque em 'Sync' novamente.",
+            "6) A auditoria de coleta/finalização offline fica visível após sincronizar e atualizar o histórico.",
         ],
         "historico": [
             "Offline / Sync:",
@@ -5376,8 +5866,9 @@ def main(page: ft.Page):
         "1) Revise quem fez o pedido, local / obra e data da solicitacao.",
         "2) Toque em 'Detalhes' para conferir os itens antes da decisao.",
         "3) Use 'Aprovar' quando o pedido puder virar uma entrega/checklist.",
-        "4) Use 'Cancelar' quando o pedido nao puder seguir e informe o motivo.",
-        "5) Depois da analise, o pedido some desta aba e vai para o historico de solicitacoes.",
+        "4) Ao aprovar, o sistema registra quem aprovou e cria a entrega para a aba Entr.",
+        "5) Use 'Cancelar' quando o pedido nao puder seguir e informe o motivo.",
+        "6) Depois da analise, o pedido some desta aba e vai para o historico de solicitacoes.",
     ]
     help_map["solicitacao"] = [
         "Solicitacao",
@@ -5387,13 +5878,15 @@ def main(page: ft.Page):
         "3) Escolha as ferramentas e ajuste as quantidades.",
         "4) Toque em 'Enviar solicitacao'.",
         "5) Depois do envio, a tela fecha sozinha e mostra uma confirmacao.",
-        "6) Se quiser desistir antes de enviar, toque em 'Fechar'.",
+        "6) Quando o pedido for aprovado, ele vira uma entrega/checklist para o supervisor.",
+        "7) Se quiser desistir antes de enviar, toque em 'Fechar'.",
     ]
     help_map["historico_solicitacoes"] = [
         "Meus pedidos",
         "",
         "1) Aqui aparecem as solicitacoes feitas pelo jardineiro.",
         "2) Toque em um pedido para abrir os detalhes.",
+        "3) Quando o pedido for aprovado, ele vira um checklist/entrega para o supervisor.",
         "",
         "Status da solicitacao:",
         "1) SOLICITADA: pedido enviado e aguardando analise.",
@@ -5410,12 +5903,19 @@ def main(page: ft.Page):
         "1) Aqui aparecem os checklists que ja foram encerrados.",
         "2) Use os filtros por nome, data e pendencia para localizar mais rapido.",
         "3) Toque em um item da lista para abrir os detalhes.",
+        "4) Nos detalhes, veja ferramentas, observacao e a seção Auditoria.",
         "",
         "Status do checklist finalizado:",
         "1) OK: tudo foi devolvido corretamente e o checklist foi fechado sem pendencia.",
         "2) PENDENTE: faltou ferramenta ou quantidade na devolucao.",
         "3) REGULARIZADO: havia pendencia, mas ela foi corrigida depois.",
         "4) PENDENTE_SYNC: o checklist foi finalizado offline e ainda espera sincronizacao.",
+        "",
+        "Auditoria:",
+        "1) Mostra eventos em ordem, com data/hora e usuario responsavel.",
+        "2) Eventos novos incluem aprovacao, entrega iniciada/finalizada, pedido reaberto/editado, coleta iniciada/finalizada e regularizacao.",
+        "3) O campo 'Supervisor' continua aparecendo por compatibilidade, mas a Auditoria e o local correto para ver quem fez cada acao.",
+        "4) Movimentos antigos podem aparecer sem eventos estruturados.",
         "",
         "Importante:",
         "1) So o ADMIN pode regularizar item faltando.",
@@ -5427,6 +5927,7 @@ def main(page: ft.Page):
         "1) Selecione 'Historico de solicitacoes' no campo 'Exibir'.",
         "2) Use a busca por nome para localizar jardineiro, aprovador ou cancelador mais rapido.",
         "3) Aqui aparecem os pedidos ja analisados.",
+        "4) Para ver a auditoria do checklist criado, volte para 'Checklists concluidos' e abra o movimento.",
         "",
         "Status da solicitacao:",
         "1) CONVERTIDA: o pedido foi aprovado e virou uma entrega/checklist.",
@@ -5444,6 +5945,7 @@ def main(page: ft.Page):
         "1) A aprovacao ou cancelamento precisa internet para gravar no servidor.",
         "2) Se a conexao falhar, toque em 'Sync' e confira a aba novamente.",
         "3) Os pedidos ja analisados aparecem no historico depois que o backend confirma a mudanca.",
+        "4) A auditoria da aprovacao aparece no movimento criado, dentro do historico de checklists.",
     ]
     help_sync_map["solicitacao"] = [
         "Offline / Sync:",
@@ -5462,6 +5964,8 @@ def main(page: ft.Page):
         "1) Em 'Checklists concluidos', registros offline podem aparecer como PENDENTE_SYNC.",
         "2) Em 'Historico de solicitacoes', a lista depende do backend atualizado.",
         "3) Toque em 'Atualizar' depois do Sync para recarregar os dados.",
+        "4) A seção Auditoria depende do servidor; eventos offline aparecem depois que a pendencia for sincronizada.",
+        "5) Movimentos antigos sem auditoria estruturada continuam abrindo normalmente.",
     ]
     help_sync_map["historico_solicitacoes_admin"] = help_sync_map["historico"]
 
@@ -5502,7 +6006,7 @@ def main(page: ft.Page):
         dlg_help.open = True
         page.update()
 
-    btn_help = ft.IconButton(icon=ft.Icons.ERROR_OUTLINE, tooltip="Ajuda", on_click=abrir_ajuda)
+    btn_help = ft.IconButton(icon=ft.Icons.ERROR_OUTLINE, tooltip="Ajuda da tela", on_click=abrir_ajuda)
 
     # ============================================================
     # Montar app após login (ADMIN vs SUPERVISOR)
@@ -5986,7 +6490,20 @@ def main(page: ft.Page):
             themed_input_style(control)
 
         form_style = themed_button_style()
-        for button in (btn_add_ferramenta, btn_importar_excel, btn_modelo_excel, btn_login):
+        for button in (
+            btn_add_ferramenta,
+            btn_importar_excel,
+            btn_modelo_excel,
+            btn_retomar,
+            btn_editar_pedido,
+            btn_pesquisar_coleta,
+            btn_limpar_busca_coleta,
+            btn_carregar_entrega,
+            btn_salvar_entrega,
+            btn_finalizar,
+            btn_reabrir_entrega,
+            btn_login,
+        ):
             button.style = form_style
 
         excel_hint.color = ft.Colors.GREY_600 if dark else colors["text_muted"]
@@ -6017,4 +6534,3 @@ def main(page: ft.Page):
 
 if __name__ == "__main__":
     ft.run(main)
-

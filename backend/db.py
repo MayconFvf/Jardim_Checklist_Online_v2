@@ -58,6 +58,20 @@ def init_db():
             supervisor_nome TEXT
         );
         """)
+
+        # auditoria estruturada dos movimentos/checklists
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS movimentos_eventos (
+            id SERIAL PRIMARY KEY,
+            movimento_id INTEGER NOT NULL,
+            tipo_evento TEXT NOT NULL,
+            usuario_id INTEGER,
+            usuario_nome TEXT,
+            criado_em TEXT NOT NULL,
+            detalhes TEXT,
+            FOREIGN KEY (movimento_id) REFERENCES movimentos(id) ON DELETE CASCADE
+        );
+        """)
         
         # alertas para admins
         cur.execute("""
@@ -198,6 +212,6 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_solicitacoes_jard_status ON solicitacoes (jardineiro_nome, status)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_solicitacoes_itens_ferramenta ON solicitacoes_itens (ferramenta_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_alertas_admin_lido_id ON alertas_admin (lido, id DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_movimentos_eventos_movimento_id ON movimentos_eventos (movimento_id, id)")
         
         conn.commit()
-

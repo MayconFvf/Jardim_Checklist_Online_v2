@@ -543,6 +543,27 @@ def _sync_movimento_itens(movimento_id: int, itens: dict):
     return True
 
 
+def _sync_movimento_evento(movimento_id: int, evento: dict | None):
+    if not evento:
+        return True
+
+    payload = {
+        "evento": (evento.get("evento") or evento.get("detalhes") or evento.get("tipo_evento") or "").strip(),
+        "tipo_evento": evento.get("tipo_evento"),
+        "detalhes": evento.get("detalhes"),
+    }
+    if not payload["evento"]:
+        return True
+
+    r = _request_no_queue(
+        "POST",
+        f"{API_BASE_URL}/movimentos/{int(movimento_id)}/eventos",
+        json=payload,
+        headers=_headers(None),
+    )
+    return 200 <= r.status_code < 300
+
+
 def _sync_movimento_create_with_items(item: dict):
     current = dict(item)
     jardineiro_nome = current.get("jardineiro_nome")
@@ -575,6 +596,11 @@ def _sync_movimento_create_with_items(item: dict):
 
         if not _sync_movimento_itens(int(mid), current.get("itens") or {}):
             return False, current
+
+        if not _sync_movimento_evento(int(mid), current.get("evento_after_itens")):
+            current["server_movimento_id"] = int(mid)
+            return False, current
+        current.pop("evento_after_itens", None)
 
         entregas = current.get("entregas") or {}
         if entregas:
@@ -615,6 +641,8 @@ def _sync_movimento_set_itens(item: dict):
     current = dict(item)
     try:
         if not _sync_movimento_itens(int(current["movimento_id"]), current.get("itens") or {}):
+            return False, current
+        if not _sync_movimento_evento(int(current["movimento_id"]), current.get("evento_after_itens")):
             return False, current
     except (requests.RequestException, TemporaryConnectionError):
         return False, current
@@ -726,6 +754,34 @@ def set_usuario_ativo(user_id: int, ativo: int, user_admin: dict | None = None) 
     r = _request(
         "POST",
         f"{API_BASE_URL}/usuarios/{int(user_id)}/ativo",
+        json=payload,
+        headers=_headers(user_admin),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return True
+
+
+def alterar_tipo_usuario(user_id: int, novo_role: str, user_admin: dict | None = None) -> bool:
+    payload = {"role": (novo_role or "").strip().upper()}
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/usuarios/{int(user_id)}/role",
+        json=payload,
+        headers=_headers(user_admin),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return True
+
+
+def alterar_nome_usuario(user_id: int, novo_username: str, user_admin: dict | None = None) -> bool:
+    payload = {"username": (novo_username or "").strip()}
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/usuarios/{int(user_id)}/username",
         json=payload,
         headers=_headers(user_admin),
     )
@@ -1096,6 +1152,51 @@ def finalizar_movimento(
     if is_offline_queued(data):
         return OFFLINE_SENTINEL
     return data["status"], data.get("faltando") or []
+
+
+def reabrir_entrega(movimento_id: int, user: dict | None = None) -> dict:
+    try:
+        r = _request_no_queue(
+            "POST",
+            f"{API_BASE_URL}/movimentos/{int(movimento_id)}/reabrir-entrega",
+            headers=_headers(user),
+        )
+    except TemporaryConnectionError:
+        raise Exception("Sem conexão para reabrir a entrega agora. Tente novamente com internet.") from None
+    return _raise_for_api(r)
+
+
+def registrar_evento_movimento(
+    movimento_id: int,
+    evento: str,
+    user: dict | None = None,
+    tipo_evento: str | None = None,
+    detalhes: str | None = None,
+):
+    payload = {
+        "evento": (evento or "").strip(),
+        "tipo_evento": (tipo_evento or "").strip().upper() if tipo_evento else None,
+        "detalhes": (detalhes or "").strip() if detalhes else None,
+    }
+    r = _request(
+        "POST",
+        f"{API_BASE_URL}/movimentos/{int(movimento_id)}/eventos",
+        json=payload,
+        headers=_headers(user),
+    )
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        return OFFLINE_SENTINEL
+    return data
+
+
+def listar_eventos_movimento(movimento_id: int, user: dict | None = None) -> list[dict]:
+    r = _request(
+        "GET",
+        f"{API_BASE_URL}/movimentos/{int(movimento_id)}/eventos",
+        headers=_headers(user),
+    )
+    return _raise_for_api(r)
 
 
 # =========================
