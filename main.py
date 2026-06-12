@@ -450,6 +450,55 @@ def main(page: ft.Page):
     def movimento_liberado_para_coleta(movimento_id: int) -> bool:
         return bool(cache_get(f"movimento_liberado_para_coleta_{int(movimento_id)}", False))
 
+    def marcar_movimento_finalizado_localmente(movimento_id: int, finalizado: bool = True):
+        cache_name = f"movimento_finalizado_localmente_{int(movimento_id)}"
+        if finalizado:
+            cache_set(cache_name, True)
+        else:
+            cache_delete(cache_name)
+
+    def movimento_finalizado_localmente(movimento_id: int) -> bool:
+        return bool(cache_get(f"movimento_finalizado_localmente_{int(movimento_id)}", False))
+
+    DEBUG_COL_DROPDOWN = os.getenv("DEBUG_COL_DROPDOWN", "0").strip().lower() not in {"0", "false", "no", "off"}
+
+    def log_col_dropdown(mensagem: str):
+        if DEBUG_COL_DROPDOWN:
+            print(f"[COL_DROPDOWN] {mensagem}")
+
+    def normalizar_nome_jardineiro_cache(nome: str | None) -> str:
+        return "_".join((nome or "").strip().lower().split())
+
+    def marcar_jardineiro_finalizado_localmente(nome: str | None, finalizado: bool = True, finalizado_em: str | None = None):
+        nome_norm = normalizar_nome_jardineiro_cache(nome)
+        if not nome_norm:
+            return
+        cache_name = f"jardineiro_finalizado_localmente_{nome_norm}"
+        if finalizado:
+            cache_set(cache_name, finalizado_em or agora_local_iso())
+        else:
+            cache_delete(cache_name)
+
+    def jardineiro_finalizado_localmente_em(nome: str | None):
+        nome_norm = normalizar_nome_jardineiro_cache(nome)
+        if not nome_norm:
+            return None
+        return cache_get(f"jardineiro_finalizado_localmente_{nome_norm}", None)
+
+    def filtrar_movimentos_nao_finalizados_localmente(movimentos: list[dict] | None) -> list[dict]:
+        filtrados = []
+        for mv in movimentos or []:
+            try:
+                mid = int(mv.get("id") or 0)
+            except Exception:
+                continue
+            if mid <= 0:
+                continue
+            if movimento_finalizado_localmente(mid):
+                continue
+            filtrados.append(mv)
+        return filtrados
+
     def marcar_movimento_reaberto_entrega(movimento_id: int, reaberto: bool = True):
         cache_name = f"movimento_reaberto_entrega_{int(movimento_id)}"
         if reaberto:
@@ -531,11 +580,34 @@ def main(page: ft.Page):
             return
         limpar_estado_reabertura_movimento(mid)
 
-    def limpar_cache_movimento_finalizado(movimento_id):
+    def limpar_cache_movimento_finalizado(movimento_id, finalizado: bool = True):
         try:
             mid = int(movimento_id)
         except Exception:
             return
+
+        movimento_snapshot = cache_get(f"movimento_aberto_{mid}", {}) or {}
+        movimentos_cache = cache_get("movimentos_abertos", [])
+        nome_jardineiro = ""
+        if isinstance(movimento_snapshot, dict):
+            nome_jardineiro = movimento_snapshot.get("jardineiro_nome") or ""
+        if not nome_jardineiro and isinstance(movimentos_cache, list):
+            for mv in movimentos_cache:
+                try:
+                    if int(mv.get("id") or 0) == mid:
+                        nome_jardineiro = mv.get("jardineiro_nome") or ""
+                        break
+                except Exception:
+                    continue
+
+        marcar_movimento_finalizado_localmente(mid, finalizado)
+        marcar_jardineiro_finalizado_localmente(nome_jardineiro, finalizado)
+        log_col_dropdown(
+            f"limpar_cache_movimento_finalizado mid={mid} finalizado={finalizado} "
+            f"jardineiro={nome_jardineiro or '-'}"
+        )
+        if finalizado:
+            limpar_estado_reabertura_movimento(mid)
 
         cache_delete(f"movimento_aberto_{mid}")
         cache_delete(f"itens_movimento_{mid}")
@@ -543,7 +615,6 @@ def main(page: ft.Page):
         cache_delete(f"itens_detalhado_{mid}")
         cache_delete(f"movimento_liberado_para_coleta_{mid}")
 
-        movimentos_cache = cache_get("movimentos_abertos", [])
         if isinstance(movimentos_cache, list):
             movimentos_cache = [
                 mv for mv in movimentos_cache
@@ -639,6 +710,44 @@ def main(page: ft.Page):
             reverse=True,
         )
         return movimentos
+
+    def motivo_movimento_offline_oculto_para_coleta(movimento: dict | None) -> str:
+        if not movimento:
+            return "sem_movimento"
+        if movimento.get("finalize_after_sync"):
+            return "finalize_after_sync"
+
+        try:
+            server_mid = int(movimento.get("server_movimento_id") or 0)
+        except Exception:
+            server_mid = 0
+
+        if server_mid > 0 and movimento_finalizado_localmente(server_mid):
+            return f"server_finalizado_localmente:{server_mid}"
+
+        nome_jardineiro = movimento.get("jardineiro_nome") or ""
+        finalizado_em = jardineiro_finalizado_localmente_em(nome_jardineiro)
+        if finalizado_em:
+            dt_movimento = str(
+                movimento.get("dt_coleta_local")
+                or movimento.get("dt_entrega_local")
+                or movimento.get("updated_at_local")
+                or ""
+            )
+            if not dt_movimento or dt_movimento <= str(finalizado_em):
+                return f"jardineiro_finalizado_localmente:{finalizado_em}"
+
+        return ""
+
+    def movimento_offline_visivel_para_coleta(movimento: dict | None) -> bool:
+        return not motivo_movimento_offline_oculto_para_coleta(movimento)
+
+    def listar_movimentos_offline_abertos_para_coleta() -> list[dict]:
+        return [
+            mv
+            for mv in listar_movimentos_offline_local(include_finalizados=False)
+            if movimento_offline_visivel_para_coleta(mv)
+        ]
 
     def obter_movimento_offline_local(local_id: str | None):
         if not local_id:
@@ -806,11 +915,14 @@ def main(page: ft.Page):
     def listar_movimentos_abertos_cached():
         try:
             movimentos = listar_movimentos_abertos()
+            movimentos = filtrar_movimentos_nao_finalizados_localmente(movimentos)
             cache_set("movimentos_abertos", movimentos)
             return movimentos
         except Exception:
-            cached = cache_get("movimentos_abertos", [])
-            if cached:
+            cached = cache_get("movimentos_abertos", None)
+            if cached is not None:
+                cached = filtrar_movimentos_nao_finalizados_localmente(cached)
+                cache_set("movimentos_abertos", cached)
                 return cached
             raise
 
@@ -921,6 +1033,8 @@ def main(page: ft.Page):
 
         for item in oq.get_all(page):
             if item_kind(item) != "movimento_create_with_items":
+                continue
+            if not movimento_offline_visivel_para_coleta(item):
                 continue
             if (item.get("jardineiro_nome") or "").strip().lower() == nome_norm:
                 return True
@@ -2187,6 +2301,16 @@ def main(page: ft.Page):
     AUTO_REFRESH_SOLICITACOES_INTERVALO = 5
     solicitacao_fluxo_state = {"ativo": False}
 
+    def lock_ocupado_por_outra_thread(lock) -> bool:
+        try:
+            adquirido = lock.acquire(blocking=False)
+        except Exception:
+            return False
+        if adquirido:
+            lock.release()
+            return False
+        return True
+
     def texto_badge_solicitacoes(qtd: int) -> str:
         qtd = max(0, int(qtd or 0))
         return "99+" if qtd > 99 else str(qtd)
@@ -2570,6 +2694,8 @@ def main(page: ft.Page):
                     usuario,
                     (campo_obs_analise.value or "").strip(),
                 )
+                marcar_movimento_finalizado_localmente(int(movimento_id), False)
+                marcar_jardineiro_finalizado_localmente(sol.get("jardineiro_nome"), False)
                 marcar_movimento_liberado_para_coleta(int(movimento_id), False)
                 fechar_dlg()
                 toast(f"Solicitacao aprovada! Movimento #{movimento_id} criado.")
@@ -2991,7 +3117,7 @@ def main(page: ft.Page):
     def atualizar_solicitacoes_pendentes_se_mudou():
         if usuario.get("role") not in ("ADMIN", "SUPERVISOR") or existe_dialogo_aberto():
             return
-        if navegacao_tabs_lock.locked():
+        if lock_ocupado_por_outra_thread(navegacao_tabs_lock):
             return
 
         if not solicitacoes_render_lock.acquire(blocking=False):
@@ -3296,7 +3422,7 @@ def main(page: ft.Page):
 
         # movimentos offline abertos
         try:
-            offline_abertos = listar_movimentos_offline_local(include_finalizados=False)
+            offline_abertos = listar_movimentos_offline_abertos_para_coleta()
         except Exception:
             offline_abertos = []
 
@@ -3460,11 +3586,14 @@ def main(page: ft.Page):
                 btn_encerrar.disabled = False
                 qtd_map.clear()
                 status_coleta.value = f"Entrega offline preparada para: {nome}"
+                marcar_jardineiro_finalizado_localmente(nome, False)
                 render_lista_ferramentas_coleta()
                 avisar_offline_profissional()
                 page.update()
                 return
 
+            marcar_movimento_finalizado_localmente(int(mid), False)
+            marcar_jardineiro_finalizado_localmente(nome, False)
             coleta_movimento_id["id"] = mid
             coleta_movimento_id["modo"] = "server"
             coleta_movimento_id["editando_pedido"] = False
@@ -3480,7 +3609,7 @@ def main(page: ft.Page):
 
     btn_iniciar.on_click = on_iniciar_coleta
 
-    def on_encerrar_coleta(e):
+    def _legacy_on_encerrar_coleta_obsoleto(e):
         try:
             mid = coleta_movimento_id["id"]
             if not mid:
@@ -3680,12 +3809,22 @@ def main(page: ft.Page):
         except Exception:
             abertos = []
         finalizacoes_pendentes = movimento_ids_finalizacao_pendente()
-        abertos = [
-            mv
-            for mv in abertos
-            if int(mv.get("id") or 0) not in finalizacoes_pendentes
-            and not movimento_liberado_para_coleta(int(mv.get("id") or 0))
-        ]
+        abertos_filtrados = []
+        for mv in abertos:
+            try:
+                mid_mv = int(mv.get("id") or 0)
+            except Exception:
+                continue
+            if mid_mv <= 0:
+                continue
+            if mid_mv in finalizacoes_pendentes:
+                continue
+            if movimento_finalizado_localmente(mid_mv):
+                continue
+            if movimento_liberado_para_coleta(mid_mv):
+                continue
+            abertos_filtrados.append(mv)
+        abertos = abertos_filtrados
         dropdown_abertos.options = [
             ft.dropdown.Option(
                 key=str(mv["id"]),
@@ -3704,6 +3843,13 @@ def main(page: ft.Page):
                 toast("Selecione uma entrega aberta.", error=True)
                 return
             mid = int(dropdown_abertos.value)
+            if movimento_finalizado_localmente(mid):
+                toast("Esse movimento já foi finalizado. A lista foi atualizada.", error=True)
+                limpar_estado_coleta()
+                render_dropdown_abertos()
+                render_lista_ferramentas_coleta()
+                page.update()
+                return
             coleta_movimento_id["id"] = mid
             coleta_movimento_id["modo"] = "server"
             coleta_movimento_id["editando_pedido"] = getattr(e, "control", None) == btn_editar_pedido
@@ -3773,11 +3919,28 @@ def main(page: ft.Page):
 
     entrega_status = ft.Text("", color=ft.Colors.GREY_700)
     entrega_list = ft.Column(spacing=8)
+    entrega_acao_meia_col = {"xs": 6, "sm": 4}
+    entrega_acao_larga_col = {"xs": 12, "sm": 4}
 
-    btn_salvar_entrega = ft.Button("Salvar Coleta", icon=ft.Icons.SAVE, disabled=True)
+    btn_salvar_entrega = ft.Button(
+        "Salvar Coleta",
+        icon=ft.Icons.SAVE,
+        disabled=True,
+        col=entrega_acao_meia_col,
+    )
     obs_entrega = ft.TextField(label="Observação (opcional)", multiline=True, min_lines=2, max_lines=4)
-    btn_finalizar = ft.Button("Finalizar", icon=ft.Icons.CHECK, disabled=True)
-    btn_reabrir_entrega = ft.Button("Reabrir Entrega", icon=ft.Icons.UNDO, disabled=True)
+    btn_finalizar = ft.Button(
+        "Finalizar",
+        icon=ft.Icons.CHECK,
+        disabled=True,
+        col=entrega_acao_meia_col,
+    )
+    btn_reabrir_entrega = ft.Button(
+        "Reabrir Entrega",
+        icon=ft.Icons.UNDO,
+        disabled=True,
+        col=entrega_acao_larga_col,
+    )
 
     entrega_movimento_id = {"id": None, "modo": None}
     entrega_qtd_map = {}
@@ -3908,6 +4071,8 @@ def main(page: ft.Page):
         btn_encerrar.disabled = True
         dropdown_abertos.value = None
         dropdown_abertos.options = []
+        busca_coleta.value = ""
+        busca_coleta_state["texto_aplicado"] = ""
 
         entrega_movimento_id["id"] = None
         entrega_movimento_id["modo"] = None
@@ -3917,8 +4082,7 @@ def main(page: ft.Page):
         btn_salvar_entrega.disabled = True
         btn_finalizar.disabled = True
         btn_reabrir_entrega.disabled = True
-        dropdown_entrega_abertos.value = None
-        dropdown_entrega_abertos.options = []
+        resetar_dropdown_entrega_visual()
 
         render_lista_ferramentas_coleta()
         render_lista_entrega()
@@ -3940,9 +4104,15 @@ def main(page: ft.Page):
         if str(value).startswith("offline::"):
             local_id = str(value).split("::", 1)[1]
             movimento = obter_movimento_offline_local(local_id)
-            if not movimento:
-                toast("Entrega offline não encontrada.", error=True)
+            motivo_oculto = motivo_movimento_offline_oculto_para_coleta(movimento)
+            if motivo_oculto:
+                log_col_dropdown(
+                    f"carregar bloqueado origem=offline local_id={local_id} "
+                    f"motivo={motivo_oculto}"
+                )
+                toast("Entrega offline não encontrada ou já finalizada.", error=True)
                 limpar_estado_entrega()
+                render_dropdown_entrega_abertos()
                 render_lista_entrega()
                 page.update()
                 return
@@ -3966,6 +4136,14 @@ def main(page: ft.Page):
             return
 
         mid = int(value)
+        if movimento_finalizado_localmente(mid):
+            log_col_dropdown(f"carregar bloqueado origem=backend mid={mid} motivo=finalizado_localmente")
+            toast("Esse movimento já foi finalizado. A lista foi atualizada.", error=True)
+            limpar_estado_entrega()
+            render_dropdown_entrega_abertos()
+            render_lista_entrega()
+            page.update()
+            return
         try:
             mv = carregar_movimento_aberto_cached(mid)
         except Exception as ex:
@@ -3999,15 +4177,35 @@ def main(page: ft.Page):
         render_lista_entrega()
         page.update()
 
-    dropdown_entrega_abertos = ft.Dropdown(label="Selecionar Entrega aberta", expand=True)
+    def criar_dropdown_entrega_abertos_control():
+        ctrl = ft.Dropdown(label="Selecionar Entrega aberta", expand=True)
+        try:
+            themed_input_style(ctrl)
+        except Exception:
+            pass
+        return ctrl
+
+    dropdown_entrega_abertos = criar_dropdown_entrega_abertos_control()
     btn_carregar_entrega = ft.Button("Carregar", icon=ft.Icons.DOWNLOAD)
+    linha_dropdown_entrega = ft.Row([dropdown_entrega_abertos, btn_carregar_entrega])
+    dropdown_entrega_visual_state = {"versao": 0}
+
+    def resetar_dropdown_entrega_visual():
+        nonlocal dropdown_entrega_abertos
+        dropdown_entrega_visual_state["versao"] += 1
+        novo_dropdown = criar_dropdown_entrega_abertos_control()
+        novo_dropdown.key = f"dropdown_entrega_abertos_vazio_{dropdown_entrega_visual_state['versao']}"
+        novo_dropdown.value = None
+        novo_dropdown.options = []
+        dropdown_entrega_abertos = novo_dropdown
+        linha_dropdown_entrega.controls[0] = dropdown_entrega_abertos
 
     def on_btn_carregar_entrega(e):
         carregar_entrega_value(dropdown_entrega_abertos.value)
 
     btn_carregar_entrega.on_click = on_btn_carregar_entrega
 
-    def on_reabrir_entrega(e):
+    def executar_reabertura_entrega(e=None):
         try:
             mid = entrega_movimento_id["id"]
             if not mid:
@@ -4025,7 +4223,8 @@ def main(page: ft.Page):
             marcar_movimento_liberado_para_coleta(int(mid), False)
             marcar_movimento_reaberto_entrega(int(mid), True)
             marcar_movimento_alterado_pos_reabertura(int(mid), False)
-            limpar_cache_movimento_finalizado(int(mid))
+            limpar_cache_movimento_finalizado(int(mid), finalizado=False)
+            marcar_jardineiro_finalizado_localmente(res.get("jardineiro_nome"), False)
             movimentos_cache = cache_get("movimentos_abertos", [])
             if isinstance(movimentos_cache, list):
                 movimentos_cache = [
@@ -4064,27 +4263,133 @@ def main(page: ft.Page):
         except Exception as ex:
             toast(str(ex), error=True)
 
+    def fechar_confirmar_reabertura(e=None):
+        dlg_confirmar_reabertura.open = False
+        page.update()
+
+    def confirmar_reabertura_entrega(e=None):
+        fechar_confirmar_reabertura()
+        executar_reabertura_entrega()
+
+    dlg_confirmar_reabertura = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Confirmar reabertura"),
+        content=ft.Text("Tem certeza que deseja reabrir esta entrega?"),
+        actions=[
+            ft.TextButton("Não", on_click=fechar_confirmar_reabertura),
+            ft.Button("Sim, reabrir", icon=ft.Icons.UNDO, on_click=confirmar_reabertura_entrega),
+        ],
+    )
+    if dlg_confirmar_reabertura not in page.overlay:
+        page.overlay.append(dlg_confirmar_reabertura)
+
+    def on_reabrir_entrega(e):
+        mid = entrega_movimento_id["id"]
+        if not mid:
+            toast("Nenhuma coleta carregada para reabrir.", error=True)
+            return
+        if entrega_movimento_id.get("modo") != "server":
+            toast("Sincronize essa entrega antes de reabrir.", error=True)
+            return
+        dlg_confirmar_reabertura.open = True
+        page.update()
+
     btn_reabrir_entrega.on_click = on_reabrir_entrega
 
     def render_dropdown_entrega_abertos():
         try:
             abertos = listar_movimentos_abertos_cached()
-        except Exception:
+        except Exception as ex:
+            log_col_dropdown(f"backend erro ao listar abertos: {ex}")
             abertos = []
-        offline_abertos = listar_movimentos_offline_local(include_finalizados=False)
+
+        try:
+            offline_raw = listar_movimentos_offline_local(include_finalizados=False)
+        except Exception as ex:
+            log_col_dropdown(f"offline erro ao listar fila local: {ex}")
+            offline_raw = []
+
+        offline_abertos = []
+        offline_descartados = []
+        for mv in offline_raw:
+            motivo_oculto = motivo_movimento_offline_oculto_para_coleta(mv)
+            if motivo_oculto:
+                offline_descartados.append((mv, motivo_oculto))
+                continue
+            offline_abertos.append(mv)
+
         finalizacoes_pendentes = movimento_ids_finalizacao_pendente()
-        offline_server_ids = {
-            int(mv.get("server_movimento_id") or 0)
-            for mv in offline_abertos
-            if int(mv.get("server_movimento_id") or 0) > 0
-        }
-        abertos = [
-            mv
-            for mv in abertos
-            if int(mv.get("id") or 0) not in finalizacoes_pendentes
-            and int(mv.get("id") or 0) not in offline_server_ids
-            and movimento_liberado_para_coleta(int(mv.get("id") or 0))
-        ]
+        offline_server_ids = set()
+        for mv in offline_abertos:
+            try:
+                server_mid = int(mv.get("server_movimento_id") or 0)
+            except Exception:
+                server_mid = 0
+            if server_mid > 0:
+                offline_server_ids.add(server_mid)
+
+        log_col_dropdown(
+            "render inicio "
+            f"backend_pos_cache={len(abertos)} offline_raw={len(offline_raw)} "
+            f"offline_visivel={len(offline_abertos)} "
+            f"finalizacoes_pendentes={sorted(finalizacoes_pendentes)} "
+            f"offline_server_ids={sorted(offline_server_ids)} "
+            f"value_atual={dropdown_entrega_abertos.value!r}"
+        )
+
+        abertos_filtrados = []
+        backend_descartados = []
+        for mv in abertos:
+            try:
+                mid_mv = int(mv.get("id") or 0)
+            except Exception:
+                backend_descartados.append((0, mv, "id_invalido"))
+                continue
+
+            motivo_oculto = ""
+            if mid_mv <= 0:
+                motivo_oculto = "id_vazio"
+            elif mid_mv in finalizacoes_pendentes:
+                motivo_oculto = "finalizacao_pendente"
+            elif mid_mv in offline_server_ids:
+                motivo_oculto = "duplicado_na_fila_offline"
+            elif movimento_finalizado_localmente(mid_mv):
+                motivo_oculto = "finalizado_localmente"
+            elif not movimento_liberado_para_coleta(mid_mv):
+                motivo_oculto = "nao_liberado_para_coleta"
+
+            if motivo_oculto:
+                backend_descartados.append((mid_mv, mv, motivo_oculto))
+                continue
+
+            abertos_filtrados.append(mv)
+        abertos = abertos_filtrados
+
+        for mid_mv, mv, motivo in backend_descartados:
+            log_col_dropdown(
+                f"backend filtrado id={mid_mv} jardineiro={mv.get('jardineiro_nome') or '-'} "
+                f"motivo={motivo}"
+            )
+        for mv in abertos:
+            log_col_dropdown(
+                f"backend opcao id={mv.get('id')} jardineiro={mv.get('jardineiro_nome') or '-'} "
+                f"liberado={movimento_liberado_para_coleta(int(mv.get('id') or 0))}"
+            )
+
+        for mv, motivo in offline_descartados:
+            log_col_dropdown(
+                f"offline filtrado local_id={movimento_offline_local_id(mv)} "
+                f"server_id={mv.get('server_movimento_id') or '-'} "
+                f"jardineiro={mv.get('jardineiro_nome') or '-'} "
+                f"finalize_after_sync={bool(mv.get('finalize_after_sync'))} "
+                f"motivo={motivo}"
+            )
+        for mv in offline_abertos:
+            log_col_dropdown(
+                f"offline opcao local_id={movimento_offline_local_id(mv)} "
+                f"server_id={mv.get('server_movimento_id') or '-'} "
+                f"jardineiro={mv.get('jardineiro_nome') or '-'}"
+            )
 
         opcoes = [
             ft.dropdown.Option(
@@ -4105,12 +4410,28 @@ def main(page: ft.Page):
                 for mv in offline_abertos
             ]
         )
+        log_col_dropdown(
+            f"opcoes_finais qtd={len(opcoes)} "
+            f"opcoes={[f'{opt.key}:{opt.text}' for opt in opcoes]}"
+        )
+        if not opcoes:
+            log_col_dropdown("value limpo motivo=sem_opcoes")
+            resetar_dropdown_entrega_visual()
+            carregar_entrega_value(None)
+            page.update()
+            return
+
+        valor_atual = dropdown_entrega_abertos.value
         dropdown_entrega_abertos.options = opcoes
 
         valid_keys = {opt.key for opt in opcoes}
-        if dropdown_entrega_abertos.value is not None and dropdown_entrega_abertos.value not in valid_keys:
-            carregar_entrega_value(None)
-        elif not opcoes:
+        if valor_atual is not None and valor_atual in valid_keys:
+            dropdown_entrega_abertos.value = valor_atual
+        elif valor_atual is not None:
+            log_col_dropdown(
+                f"value removido value={valor_atual!r} motivo=fora_das_opcoes"
+            )
+            dropdown_entrega_abertos.value = None
             carregar_entrega_value(None)
         page.update()
 
@@ -4164,7 +4485,7 @@ def main(page: ft.Page):
 
     btn_salvar_entrega.on_click = on_salvar_entrega
 
-    def on_finalizar_entrega(e):
+    def _legacy_on_finalizar_entrega_obsoleto(e):
         try:
             mid = entrega_movimento_id["id"]
             if not mid:
@@ -4182,6 +4503,11 @@ def main(page: ft.Page):
                 movimento["observacao"] = obs_entrega.value
                 movimento["finalize_after_sync"] = True
                 movimento["dt_entrega_local"] = agora_local_iso()
+                marcar_jardineiro_finalizado_localmente(
+                    movimento.get("jardineiro_nome"),
+                    True,
+                    movimento["dt_entrega_local"],
+                )
                 salvar_movimento_offline_local(movimento)
                 limpar_cache_movimento_finalizado(mid)
                 limpar_telas_fluxo_completo("Finalização salva offline. Sincronize para concluir no servidor.")
@@ -4325,10 +4651,30 @@ def main(page: ft.Page):
                     toast("Entrega offline não encontrada.", error=True)
                     return
 
+                faltando_previsto = []
+                for fid, qtd_coletada in normalizar_mapa_int(movimento.get("itens")).items():
+                    qc = int(qtd_coletada or 0)
+                    qe = int(entregas_atuais.get(int(fid), 0))
+                    if qc > 0 and qe < qc:
+                        faltando_previsto.append({"ferramenta_id": int(fid), "qtd_coletada": qc, "qtd_entregue": qe})
+
+                justificativa_falta = None
+                if faltando_previsto:
+                    justificativa_falta = (obs_entrega.value or "").strip()
+                    if not justificativa_falta:
+                        toast("Quando houver item faltando, a justificativa é obrigatória.", error=True)
+                        return
+
                 movimento["entregas"] = entregas_atuais
                 movimento["observacao"] = obs_entrega.value
+                movimento["justificativa_falta"] = justificativa_falta
                 movimento["finalize_after_sync"] = True
                 movimento["dt_entrega_local"] = agora_local_iso()
+                marcar_jardineiro_finalizado_localmente(
+                    movimento.get("jardineiro_nome"),
+                    True,
+                    movimento["dt_entrega_local"],
+                )
                 salvar_movimento_offline_local(movimento)
                 limpar_cache_movimento_finalizado(mid)
                 limpar_telas_fluxo_completo("Finalização salva offline. Sincronize para concluir no servidor.")
@@ -4342,11 +4688,32 @@ def main(page: ft.Page):
                 page.update()
                 return
 
+            faltando_previsto = []
+            try:
+                itens_coletados = listar_itens_coletados_cached(int(mid))
+            except Exception as ex:
+                toast(f"Não foi possível conferir itens faltantes: {ex}", error=True)
+                return
+
+            for it in itens_coletados:
+                qc = int(it.get("qtd_coletada") or 0)
+                qe = int(entregas_atuais.get(it["ferramenta_id"], int(it.get("qtd_entregue") or 0)))
+                if qe < qc:
+                    faltando_previsto.append(it)
+
+            justificativa_falta = None
+            if faltando_previsto:
+                justificativa_falta = (obs_entrega.value or "").strip()
+                if not justificativa_falta:
+                    toast("Quando houver item faltando, a justificativa é obrigatória.", error=True)
+                    return
+
             op_finalizar_offline = {
                 "kind": "movimento_save_and_finalize",
                 "movimento_id": int(mid),
                 "entregas": entregas_atuais,
                 "observacao": obs_entrega.value,
+                "justificativa_falta": justificativa_falta,
                 "dt_entrega_local": agora_local_iso(),
             }
 
@@ -4379,7 +4746,11 @@ def main(page: ft.Page):
                 page.update()
                 return
 
-            res2 = finalizar_movimento(mid, observacao=obs_entrega.value)
+            res2 = finalizar_movimento(
+                mid,
+                observacao=obs_entrega.value,
+                justificativa_falta=justificativa_falta,
+            )
             if repo.is_offline_queued(res2):
                 remover_operacoes_offline(
                     lambda item: (
@@ -4413,21 +4784,22 @@ def main(page: ft.Page):
             if status == "OK":
                 toast("Finalizado: Tudo devolvido OK")
                 entrega_status.value = f"Finalizado: OK (#{mid})"
+                mensagem_finalizacao = "Coleta finalizada com sucesso."
             else:
                 nomes = ", ".join(
                     [f"{it['ferramenta_nome']} ({it['qtd_coletada'] - it['qtd_entregue']})" for it in faltando]
                 )
                 toast("Finalizado: PENDENTE", error=True)
                 entrega_status.value = f"Finalizado: PENDENTE (faltando: {nomes})"
+                mensagem_finalizacao = f"Coleta finalizada com pendência: {nomes}"
 
             registrar_finalizacao_apos_reabertura(int(mid))
             limpar_cache_movimento_finalizado(mid)
             marcar_movimento_liberado_para_coleta(int(mid), False)
-            limpar_telas_fluxo_completo("Coleta finalizada com sucesso.")
+            limpar_telas_fluxo_completo(mensagem_finalizacao)
             render_dropdown_abertos()
             render_dropdown_entrega_abertos()
             render_historico()
-            toast("Coleta finalizada!")
             page.update()
             return
         except Exception as ex:
@@ -4440,10 +4812,15 @@ def main(page: ft.Page):
             entrega_title,
             entrega_info,
             ft.Divider(),
-            ft.Row([dropdown_entrega_abertos, btn_carregar_entrega]),
+            linha_dropdown_entrega,
             entrega_status,
             ft.Divider(),
-            ft.Row([btn_salvar_entrega, btn_finalizar, btn_reabrir_entrega]),
+            ft.ResponsiveRow(
+                [btn_salvar_entrega, btn_finalizar, btn_reabrir_entrega],
+                spacing=8,
+                run_spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
             obs_entrega,
             ft.Divider(),
             ft.Text("Itens da entrega (marque o que foi coletado/devolvido)", weight="bold"),
@@ -4594,7 +4971,7 @@ def main(page: ft.Page):
     if dlg_det not in page.overlay:
         page.overlay.append(dlg_det)
 
-    def abrir_detalhe_movimento(mv: dict):
+    def _legacy_abrir_detalhe_movimento_obsoleto(mv: dict):
         try:
             mv_id = int(mv["id"])
 
@@ -4729,7 +5106,7 @@ def main(page: ft.Page):
         except Exception as ex:
             toast(f"Erro ao abrir detalhes: {ex}", error=True)
 
-    def render_historico():
+    def _legacy_render_historico_obsoleto():
         historico_list.controls.clear()
         movimentos = listar_movimentos_finalizados(limit=300)
 
@@ -6164,8 +6541,6 @@ def main(page: ft.Page):
                     main_content.content = entrega_view
                     page.update()
                     render_dropdown_entrega_abertos()
-                    if not dropdown_entrega_abertos.value and dropdown_entrega_abertos.options:
-                        dropdown_entrega_abertos.value = dropdown_entrega_abertos.options[0].key
                     render_lista_entrega()
                 else:
                     aba_atual["key"] = "historico"

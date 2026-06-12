@@ -621,7 +621,10 @@ def _sync_movimento_create_with_items(item: dict):
                 r = _request_no_queue(
                     "POST",
                     f"{API_BASE_URL}/movimentos/{int(mid)}/finalizar",
-                    json={"observacao": current.get("observacao")},
+                    json={
+                        "observacao": current.get("observacao"),
+                        "justificativa_falta": current.get("justificativa_falta"),
+                    },
                     headers=_headers(None),
                 )
             except (requests.RequestException, TemporaryConnectionError):
@@ -677,7 +680,10 @@ def _sync_movimento_save_and_finalize(item: dict):
         r = _request_no_queue(
             "POST",
             f"{API_BASE_URL}/movimentos/{int(current['movimento_id'])}/finalizar",
-            json={"observacao": current.get("observacao")},
+            json={
+                "observacao": current.get("observacao"),
+                "justificativa_falta": current.get("justificativa_falta"),
+            },
             headers=_headers(None),
         )
     except (requests.RequestException, TemporaryConnectionError):

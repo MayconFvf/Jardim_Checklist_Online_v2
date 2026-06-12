@@ -68,22 +68,9 @@ _USER_SESSION_CACHE_LOCK = Lock()
 _LAST_SOLICITACAO_SWEEP_TS = 0.0
 _SOLICITACAO_SWEEP_LOCK = Lock()
 
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    # isso garante que você veja o erro no client (curl/flet)
-    return JSONResponse(
-        status_code=500,
-        content={"detail": f"Erro interno: {type(exc).__name__}: {exc}"},
-    )
 # =========================
 # Helpers de auth
 # =========================
-def require_user(x_user_id: int | None, x_role: str | None) -> dict:
-    if not x_user_id or not x_role:
-        raise HTTPException(status_code=401, detail="Não autenticado (faltou header).")
-    return {"id": int(x_user_id), "role": str(x_role).upper()}
-
-
 def require_admin(user: dict):
     if user.get("role") != "ADMIN":
         raise HTTPException(status_code=403, detail="Acesso restrito ao ADMIN.")
@@ -180,20 +167,6 @@ def require_user(x_user_id: int | None, x_role: str | None) -> dict:
     return user
 
 
-def require_historico_access(user: dict):
-    if user.get("role") == "ADMIN":
-        return
-    if user.get("role") != "SUPERVISOR":
-        raise HTTPException(
-            status_code=403,
-            detail="Acesso restrito ao ADMIN ou SUPERVISOR.",
-        )
-    if not get_app_config_bool(CONFIG_KEY_SUPERVISOR_HISTORICO, default=False):
-        raise HTTPException(
-            status_code=403,
-            detail="O administrador desativou o historico para supervisores.",
-        )
-
 def _config_bool_from_db_value(value: Any, default: bool = False) -> bool:
     if value is None:
         return bool(default)
@@ -247,7 +220,7 @@ def require_historico_access(user: dict):
         )
 
 
-# Sobrescreve o handler inicial para evitar expor detalhes internos em produÃ§Ã£o.
+# Handler global para evitar expor detalhes internos em producao.
 @app.exception_handler(Exception)
 async def safe_global_exception_handler(request: Request, exc: Exception):
     traceback.print_exc()
