@@ -77,6 +77,7 @@ TEMPORARY_NETWORK_EXCEPTIONS = (
     NewConnectionError,
     ssl.SSLError,
 )
+TEMPORARY_HTTP_STATUS_CODES = {500, 502, 503, 504}
 
 OFFLINE_SENTINEL = "OFFLINE_QUEUED"
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -182,6 +183,13 @@ def _detail_text(r) -> str:
 
 def _log_api(msg: str):
     print(f"[API] {msg}")
+
+
+def _is_temporary_http_response(response) -> bool:
+    try:
+        return int(getattr(response, "status_code", 0) or 0) in TEMPORARY_HTTP_STATUS_CODES
+    except Exception:
+        return False
 
 
 def _has_fallback() -> bool:
@@ -369,12 +377,26 @@ def safe_request(
                 on_attempt=on_attempt,
                 on_retry=on_retry,
             )
-            if label == "fallback":
-                _activate_fallback_preference()
-            else:
-                _clear_fallback_preference(
-                    reason="primário voltou a responder | preferência restaurada para o servidor principal"
-                )
+            if _is_temporary_http_response(response):
+                status_code = int(getattr(response, "status_code", 0) or 0)
+                _log_api(f"{label} falhou | erro=HTTP {status_code}")
+                has_next_candidate = index + 1 < len(candidate_urls)
+                if has_next_candidate and on_failover:
+                    next_label = _api_label_from_url(candidate_urls[index + 1])
+                    try:
+                        on_failover(label, next_label)
+                    except Exception:
+                        pass
+                if has_next_candidate:
+                    continue
+
+            if 200 <= int(getattr(response, "status_code", 0) or 0) < 300:
+                if label == "fallback":
+                    _activate_fallback_preference()
+                else:
+                    _clear_fallback_preference(
+                        reason="primário voltou a responder | preferência restaurada para o servidor principal"
+                    )
             return response
         except _EndpointTemporaryConnectionError as ex:
             last_ex = ex.last_exception

@@ -1325,6 +1325,10 @@ def main(page: ft.Page):
             parar_auto_refresh_solicitacoes()
         except Exception:
             pass
+        try:
+            parar_auto_refresh_telas()
+        except Exception:
+            pass
         _cancel_active_login_session("volta para tela de login")
         repo.set_auth_context(None)
         carregar_preferencia_login()
@@ -1382,7 +1386,7 @@ def main(page: ft.Page):
         image=ft.DecorationImage(
             src="assets/logo_p_garden.png",
             #fit="cover",
-            fit="contain",            
+            fit="contain",
             opacity=0.2,
         ),
         bgcolor="#0b1118",
@@ -1560,7 +1564,7 @@ def main(page: ft.Page):
         ),
         actions=[
             ft.TextButton("Cancelar", on_click=fechar_editar_qtd_ferramenta),
-            ft.Button("Salvar", icon=ft.Icons.SAVE, on_click=confirmar_editar_qtd_ferramenta),
+            ft.Button("Salvar", icon=ft.Icons.SAVE, on_click=lambda e: executar_operacao_ui(confirmar_editar_qtd_ferramenta, e)),
         ],
     )
     if dlg_editar_qtd_ferr not in page.overlay:
@@ -1583,6 +1587,13 @@ def main(page: ft.Page):
             ferramentas = listar_ferramentas_cached(ativas_only=not show_inativas.value)
         except Exception:
             ferramentas = []
+        registrar_assinatura_auto_refresh(
+            "ferramentas",
+            {
+                "ativas_only": not show_inativas.value,
+                "itens": ferramentas,
+            },
+        )
 
         if not ferramentas:
             ferramentas_list.controls.append(
@@ -1772,7 +1783,7 @@ def main(page: ft.Page):
     btn_add_ferramenta = ft.Button(
         "Adicionar",
         icon=ft.Icons.ADD,
-        on_click=on_add_ferramenta,
+        on_click=lambda e: executar_operacao_ui(on_add_ferramenta, e),
         disabled=True,
         style=estilo_botao_form,
         col=botao_form,
@@ -1781,7 +1792,7 @@ def main(page: ft.Page):
     btn_importar_excel = ft.Button(
         "Importar Excel",
         icon=ft.Icons.UPLOAD_FILE,
-        on_click=on_importar_excel_click,
+        on_click=lambda e: executar_operacao_ui(on_importar_excel_click, e),
         disabled=True,
         style=estilo_botao_form,
         col=botao_importacao,
@@ -2302,6 +2313,18 @@ def main(page: ft.Page):
     navegacao_tabs_lock = threading.RLock()
     auto_refresh_solicitacoes_state = {"ativo": False, "thread": None}
     AUTO_REFRESH_SOLICITACOES_INTERVALO = 5
+    auto_refresh_telas_state = {
+        "ativo": False,
+        "thread": None,
+        "versao": 0,
+        "assinaturas": {},
+        "ultimo_historico": 0.0,
+    }
+    auto_refresh_telas_lock = threading.RLock()
+    operacao_ui_state = {"em_andamento": 0}
+    operacao_ui_lock = threading.Lock()
+    AUTO_REFRESH_TELAS_INTERVALO = 20
+    AUTO_REFRESH_HISTORICO_INTERVALO = 60
     solicitacao_fluxo_state = {"ativo": False}
 
     def lock_ocupado_por_outra_thread(lock) -> bool:
@@ -2313,6 +2336,46 @@ def main(page: ft.Page):
             lock.release()
             return False
         return True
+
+    def assinatura_auto_refresh(dados) -> str:
+        try:
+            return json.dumps(dados, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception:
+            return repr(dados)
+
+    def registrar_assinatura_auto_refresh(chave: str, dados):
+        assinatura = assinatura_auto_refresh(dados)
+        with auto_refresh_telas_lock:
+            auto_refresh_telas_state["assinaturas"][chave] = assinatura
+        return assinatura
+
+    def auto_refresh_dados_mudaram(chave: str, dados) -> bool:
+        assinatura = assinatura_auto_refresh(dados)
+        with auto_refresh_telas_lock:
+            assinaturas = auto_refresh_telas_state["assinaturas"]
+            if assinatura == assinaturas.get(chave):
+                return False
+            assinaturas[chave] = assinatura
+        return True
+
+    def iniciar_operacao_ui():
+        with operacao_ui_lock:
+            operacao_ui_state["em_andamento"] = int(operacao_ui_state.get("em_andamento") or 0) + 1
+
+    def finalizar_operacao_ui():
+        with operacao_ui_lock:
+            operacao_ui_state["em_andamento"] = max(0, int(operacao_ui_state.get("em_andamento") or 0) - 1)
+
+    def operacao_ui_em_andamento() -> bool:
+        with operacao_ui_lock:
+            return int(operacao_ui_state.get("em_andamento") or 0) > 0
+
+    def executar_operacao_ui(func, *args, **kwargs):
+        iniciar_operacao_ui()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            finalizar_operacao_ui()
 
     def texto_badge_solicitacoes(qtd: int) -> str:
         qtd = max(0, int(qtd or 0))
@@ -2496,7 +2559,32 @@ def main(page: ft.Page):
         toast(msg, error=True)
         encerrar_fluxo_solicitacao()
 
-    def render_lista_ferramentas_solicitacao():
+    def ajustar_quantidades_solicitacao(ferramentas: list[dict], avisar_ajustes: bool = False):
+        ferramentas_por_id = {
+            int(f["id"]): f
+            for f in ferramentas
+            if f.get("id") is not None
+        }
+        ajustes = []
+        for fid, qtd in list(solicitacao_qtd_map.items()):
+            fid_int = int(fid)
+            qtd_int = int(qtd or 0)
+            if qtd_int <= 0:
+                continue
+            ferramenta = ferramentas_por_id.get(fid_int)
+            if not ferramenta:
+                solicitacao_qtd_map[fid_int] = 0
+                ajustes.append("uma ferramenta escolhida ficou indisponivel")
+                continue
+            limite = limite_disponivel_solicitacao(ferramenta)
+            if qtd_int > limite:
+                solicitacao_qtd_map[fid_int] = limite
+                nome = ferramenta.get("nome") or f"#{fid_int}"
+                ajustes.append(f"{nome}: ajustado para {limite}")
+        if ajustes and avisar_ajustes:
+            toast("Estoque atualizado: " + "; ".join(ajustes[:3]), error=True)
+
+    def render_lista_ferramentas_solicitacao(avisar_ajustes: bool = False):
         solicitacao_ferramentas_list.controls.clear()
 
         if not solicitacao_fluxo_state["ativo"]:
@@ -2507,6 +2595,8 @@ def main(page: ft.Page):
             ferramentas = listar_ferramentas_cached(ativas_only=True)
         except Exception:
             ferramentas = []
+        registrar_assinatura_auto_refresh("solicitacao_ferramentas", ferramentas)
+        ajustar_quantidades_solicitacao(ferramentas, avisar_ajustes=avisar_ajustes)
 
         texto_busca = (solicitacao_busca.value or "").strip().lower()
         if texto_busca:
@@ -3086,7 +3176,7 @@ def main(page: ft.Page):
         ],
     )
 
-    btn_enviar_solicitacao.on_click = on_enviar_solicitacao
+    btn_enviar_solicitacao.on_click = lambda e: executar_operacao_ui(on_enviar_solicitacao, e)
 
     def assinatura_solicitacoes_pendentes(solicitacoes: list[dict]) -> tuple:
         return tuple(
@@ -3146,6 +3236,8 @@ def main(page: ft.Page):
     def loop_auto_refresh_solicitacoes():
         while auto_refresh_solicitacoes_state.get("ativo"):
             time.sleep(AUTO_REFRESH_SOLICITACOES_INTERVALO)
+            if not auto_refresh_solicitacoes_state.get("ativo"):
+                break
             atualizar_solicitacoes_pendentes_se_mudou()
 
     def iniciar_auto_refresh_solicitacoes():
@@ -3171,6 +3263,192 @@ def main(page: ft.Page):
             iniciar_auto_refresh_solicitacoes()
         else:
             parar_auto_refresh_solicitacoes()
+
+    def cadastro_ferramenta_em_edicao() -> bool:
+        try:
+            return bool(
+                (nome_ferr.value or "").strip()
+                or (cat_ferr.value or "").strip()
+                or (qtd_total_ferr.value or "1").strip() not in ("", "1")
+            )
+        except Exception:
+            return True
+
+    def tela_entrega_visual_ocupada() -> bool:
+        try:
+            return bool(
+                coleta_movimento_id.get("id")
+                or dropdown_abertos.value
+                or (jardineiro_nome.value or "").strip()
+                or (busca_coleta.value or "").strip()
+                or (busca_coleta_state.get("texto_aplicado") or "").strip()
+                or any(int(qtd or 0) > 0 for qtd in qtd_map.values())
+            )
+        except Exception:
+            return True
+
+    def tela_coleta_visual_ocupada() -> bool:
+        try:
+            return bool(
+                entrega_movimento_id.get("id")
+                or dropdown_entrega_abertos.value
+                or (obs_entrega.value or "").strip()
+                or any(int(qtd or 0) > 0 for qtd in entrega_qtd_map.values())
+            )
+        except Exception:
+            return True
+
+    def historico_ocupado_para_auto_refresh() -> bool:
+        try:
+            if modo_historico_admin_solicitacoes():
+                return filtros_historico_solicitacoes_ativos()
+            return filtros_historico_ativos()
+        except Exception:
+            return True
+
+    def movimentos_filtrados_para_entrega_visual(movimentos: list[dict]) -> list[dict]:
+        finalizacoes_pendentes = movimento_ids_finalizacao_pendente()
+        abertos_filtrados = []
+        for mv in movimentos or []:
+            try:
+                mid_mv = int(mv.get("id") or 0)
+            except Exception:
+                continue
+            if mid_mv <= 0:
+                continue
+            if mid_mv in finalizacoes_pendentes:
+                continue
+            if movimento_finalizado_localmente(mid_mv):
+                continue
+            if movimento_liberado_para_coleta(mid_mv):
+                continue
+            abertos_filtrados.append(mv)
+        return abertos_filtrados
+
+    def atualizar_auto_refresh_ferramentas():
+        if not is_admin() or cadastro_ferramenta_em_edicao():
+            return
+        ferramentas = listar_ferramentas_cached(ativas_only=not show_inativas.value)
+        dados = {
+            "ativas_only": not show_inativas.value,
+            "itens": ferramentas,
+        }
+        if auto_refresh_dados_mudaram("ferramentas", dados):
+            render_ferramentas()
+
+    def atualizar_auto_refresh_entrega_visual():
+        if tela_entrega_visual_ocupada():
+            return
+        movimentos = listar_movimentos_abertos_cached()
+        movimentos = movimentos_filtrados_para_entrega_visual(movimentos)
+        if auto_refresh_dados_mudaram("coleta_movimentos_abertos", movimentos):
+            render_dropdown_abertos()
+
+    def atualizar_auto_refresh_coleta_visual():
+        if tela_coleta_visual_ocupada():
+            return
+        movimentos = listar_movimentos_abertos_cached()
+        try:
+            offline_raw = listar_movimentos_offline_local(include_finalizados=False)
+        except Exception:
+            offline_raw = []
+        dados = {
+            "backend": movimentos,
+            "offline": offline_raw,
+            "finalizacoes_pendentes": sorted(movimento_ids_finalizacao_pendente()),
+        }
+        if auto_refresh_dados_mudaram("entrega_movimentos_abertos", dados):
+            render_dropdown_entrega_abertos()
+
+    def atualizar_auto_refresh_solicitacao_jardineiro():
+        if usuario.get("role") != "JARDINEIRO" or not solicitacao_fluxo_state["ativo"]:
+            return
+        ferramentas = listar_ferramentas_cached(ativas_only=True)
+        if auto_refresh_dados_mudaram("solicitacao_ferramentas", ferramentas):
+            render_lista_ferramentas_solicitacao(avisar_ajustes=True)
+
+    def atualizar_auto_refresh_historico():
+        if historico_ocupado_para_auto_refresh():
+            return
+        agora = time.monotonic()
+        ultimo = float(auto_refresh_telas_state.get("ultimo_historico") or 0.0)
+        if agora - ultimo < AUTO_REFRESH_HISTORICO_INTERVALO:
+            return
+        auto_refresh_telas_state["ultimo_historico"] = agora
+        if modo_historico_admin_solicitacoes():
+            solicitacoes = listar_historico_solicitacoes(user=usuario)
+            if auto_refresh_dados_mudaram("historico_solicitacoes_admin", solicitacoes):
+                historico_solicitacoes_state["carregado"] = False
+                render_historico(recarregar=True)
+            return
+        movimentos = listar_movimentos_finalizados_cached(limit=300, user=usuario)
+        if auto_refresh_dados_mudaram("historico_movimentos", movimentos):
+            historico_state["carregado"] = False
+            render_historico(recarregar=True)
+
+    def atualizar_aba_atual_se_mudou():
+        if not usuario.get("id") or existe_dialogo_aberto() or operacao_ui_em_andamento():
+            return
+        if not navegacao_tabs_lock.acquire(blocking=False):
+            return
+        if not auto_refresh_telas_lock.acquire(blocking=False):
+            navegacao_tabs_lock.release()
+            return
+        try:
+            key = aba_atual.get("key")
+            if key == "ferramentas":
+                atualizar_auto_refresh_ferramentas()
+            elif key == "coleta":
+                atualizar_auto_refresh_entrega_visual()
+            elif key == "entrega":
+                atualizar_auto_refresh_coleta_visual()
+            elif key == "solicitacao":
+                atualizar_auto_refresh_solicitacao_jardineiro()
+            elif key == "historico":
+                atualizar_auto_refresh_historico()
+        except Exception as ex:
+            print(f"Auto-refresh telas falhou: {ex}")
+        finally:
+            auto_refresh_telas_lock.release()
+            navegacao_tabs_lock.release()
+
+    def loop_auto_refresh_telas(versao: int):
+        while (
+            auto_refresh_telas_state.get("ativo")
+            and int(auto_refresh_telas_state.get("versao") or 0) == int(versao)
+        ):
+            time.sleep(AUTO_REFRESH_TELAS_INTERVALO)
+            if not (
+                auto_refresh_telas_state.get("ativo")
+                and int(auto_refresh_telas_state.get("versao") or 0) == int(versao)
+            ):
+                break
+            atualizar_aba_atual_se_mudou()
+
+    def iniciar_auto_refresh_telas():
+        if not usuario.get("id"):
+            return
+        with auto_refresh_telas_lock:
+            thread = auto_refresh_telas_state.get("thread")
+            if auto_refresh_telas_state.get("ativo") and thread and thread.is_alive():
+                return
+            auto_refresh_telas_state["ativo"] = True
+            auto_refresh_telas_state["versao"] = int(auto_refresh_telas_state.get("versao") or 0) + 1
+            auto_refresh_telas_state["ultimo_historico"] = 0.0
+            versao = int(auto_refresh_telas_state["versao"])
+            thread = threading.Thread(
+                target=loop_auto_refresh_telas,
+                args=(versao,),
+                name="telas-auto-refresh",
+                daemon=True,
+            )
+            auto_refresh_telas_state["thread"] = thread
+            thread.start()
+
+    def parar_auto_refresh_telas():
+        with auto_refresh_telas_lock:
+            auto_refresh_telas_state["ativo"] = False
+            auto_refresh_telas_state["versao"] = int(auto_refresh_telas_state.get("versao") or 0) + 1
 
     def render_solicitacoes_pendentes():
         solicitacoes_pendentes_list.controls.clear()
@@ -3610,7 +3888,7 @@ def main(page: ft.Page):
         except Exception as ex:
             toast(str(ex), error=True)
 
-    btn_iniciar.on_click = on_iniciar_coleta
+    btn_iniciar.on_click = lambda e: executar_operacao_ui(on_iniciar_coleta, e)
 
     def _legacy_on_encerrar_coleta_obsoleto(e):
         try:
@@ -3828,6 +4106,7 @@ def main(page: ft.Page):
                 continue
             abertos_filtrados.append(mv)
         abertos = abertos_filtrados
+        registrar_assinatura_auto_refresh("coleta_movimentos_abertos", abertos)
         dropdown_abertos.options = [
             ft.dropdown.Option(
                 key=str(mv["id"]),
@@ -3876,8 +4155,8 @@ def main(page: ft.Page):
         except Exception as ex:
             toast(str(ex), error=True)
 
-    btn_retomar.on_click = on_retomar
-    btn_editar_pedido.on_click = on_retomar
+    btn_retomar.on_click = lambda e: executar_operacao_ui(on_retomar, e)
+    btn_editar_pedido.on_click = lambda e: executar_operacao_ui(on_retomar, e)
 
     def render_coleta():
         render_dropdown_abertos()
@@ -4206,7 +4485,98 @@ def main(page: ft.Page):
     def on_btn_carregar_entrega(e):
         carregar_entrega_value(dropdown_entrega_abertos.value)
 
-    btn_carregar_entrega.on_click = on_btn_carregar_entrega
+    btn_carregar_entrega.on_click = lambda e: executar_operacao_ui(on_btn_carregar_entrega, e)
+
+    def executar_reabertura_entrega(e=None):
+        try:
+            mid = entrega_movimento_id["id"]
+            if not mid:
+                toast("Nenhuma coleta carregada para reabrir.", error=True)
+                return
+            if entrega_movimento_id.get("modo") != "server":
+                toast("Sincronize essa entrega antes de reabrir.", error=True)
+                return
+
+            res = reabrir_entrega(int(mid), usuario)
+            if repo.is_offline_queued(res):
+                toast("Sem conexão para reabrir agora. Tente novamente com internet.", error=True)
+                return
+
+            marcar_movimento_liberado_para_coleta(int(mid), False)
+            marcar_movimento_reaberto_entrega(int(mid), True)
+            marcar_movimento_alterado_pos_reabertura(int(mid), False)
+            limpar_cache_movimento_finalizado(int(mid), finalizado=False)
+            marcar_jardineiro_finalizado_localmente(res.get("jardineiro_nome"), False)
+            movimentos_cache = cache_get("movimentos_abertos", [])
+            if isinstance(movimentos_cache, list):
+                movimentos_cache = [
+                    mv for mv in movimentos_cache
+                    if int(mv.get("id") or 0) != int(mid)
+                ]
+                movimentos_cache.insert(
+                    0,
+                    {
+                        "id": int(mid),
+                        "jardineiro_nome": res.get("jardineiro_nome") or "-",
+                        "dt_coleta": res.get("dt_coleta"),
+                        "supervisor_nome": res.get("supervisor_nome") or usuario["username"],
+                    },
+                )
+                cache_set("movimentos_abertos", movimentos_cache)
+
+            entrega_movimento_id["id"] = None
+            entrega_movimento_id["modo"] = None
+            entrega_qtd_map.clear()
+            dropdown_entrega_abertos.value = None
+            btn_salvar_entrega.disabled = True
+            btn_finalizar.disabled = True
+            btn_reabrir_entrega.disabled = True
+            obs_entrega.value = ""
+            entrega_status.value = "Entrega reaberta. Abra Entr. para editar o pedido."
+
+            render_dropdown_abertos()
+            if any(str(opt.key) == str(mid) for opt in dropdown_abertos.options):
+                dropdown_abertos.value = str(mid)
+            render_dropdown_entrega_abertos()
+            render_lista_entrega()
+            render_lista_ferramentas_coleta()
+            toast("Entrega reaberta. O pedido voltou para Entr.")
+            page.update()
+        except Exception as ex:
+            toast(str(ex), error=True)
+
+    def fechar_confirmar_reabertura(e=None):
+        dlg_confirmar_reabertura.open = False
+        page.update()
+
+    def confirmar_reabertura_entrega(e=None):
+        fechar_confirmar_reabertura()
+        executar_operacao_ui(executar_reabertura_entrega)
+
+    dlg_confirmar_reabertura = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Confirmar reabertura"),
+        content=ft.Text("Tem certeza que deseja reabrir esta entrega?"),
+        actions=[
+            ft.TextButton("Não", on_click=fechar_confirmar_reabertura),
+            ft.Button("Sim, reabrir", icon=ft.Icons.UNDO, on_click=confirmar_reabertura_entrega),
+        ],
+    )
+    if dlg_confirmar_reabertura not in page.overlay:
+        page.overlay.append(dlg_confirmar_reabertura)
+
+    def on_reabrir_entrega(e):
+        mid = entrega_movimento_id["id"]
+        if not mid:
+            toast("Nenhuma coleta carregada para reabrir.", error=True)
+            return
+        if entrega_movimento_id.get("modo") != "server":
+            toast("Sincronize essa entrega antes de reabrir.", error=True)
+            return
+        dlg_confirmar_reabertura.open = True
+        page.update()
+
+    btn_reabrir_entrega.on_click = on_reabrir_entrega
 
     def executar_reabertura_entrega(e=None):
         try:
@@ -4311,6 +4681,8 @@ def main(page: ft.Page):
         except Exception as ex:
             log_col_dropdown(f"offline erro ao listar fila local: {ex}")
             offline_raw = []
+        abertos_para_assinatura = list(abertos or [])
+        offline_raw_para_assinatura = list(offline_raw or [])
 
         offline_abertos = []
         offline_descartados = []
@@ -4413,6 +4785,14 @@ def main(page: ft.Page):
                 for mv in offline_abertos
             ]
         )
+        registrar_assinatura_auto_refresh(
+            "entrega_movimentos_abertos",
+            {
+                "backend": abertos_para_assinatura,
+                "offline": offline_raw_para_assinatura,
+                "finalizacoes_pendentes": sorted(finalizacoes_pendentes),
+            },
+        )
         log_col_dropdown(
             f"opcoes_finais qtd={len(opcoes)} "
             f"opcoes={[f'{opt.key}:{opt.text}' for opt in opcoes]}"
@@ -4486,7 +4866,7 @@ def main(page: ft.Page):
         except Exception as ex:
             toast(str(ex), error=True)
 
-    btn_salvar_entrega.on_click = on_salvar_entrega
+    btn_salvar_entrega.on_click = lambda e: executar_operacao_ui(on_salvar_entrega, e)
 
     def _legacy_on_finalizar_entrega_obsoleto(e):
         try:
@@ -4557,7 +4937,7 @@ def main(page: ft.Page):
                 btn_salvar_entrega.disabled = True
                 btn_finalizar.disabled = True
                 obs_entrega.value = ""
-                entrega_status.value = "FinalizaÃ§Ã£o salva offline. Sincronize para concluir no servidor."
+                entrega_status.value = "Finalização salva offline. Sincronize para concluir no servidor."
                 render_dropdown_entrega_abertos()
                 render_lista_entrega()
                 avisar_offline_profissional()
@@ -4606,7 +4986,7 @@ def main(page: ft.Page):
                 btn_salvar_entrega.disabled = True
                 btn_finalizar.disabled = True
                 obs_entrega.value = ""
-                entrega_status.value = "FinalizaÃ§Ã£o salva offline. Sincronize para concluir no servidor."
+                entrega_status.value = "Finalização salva offline. Sincronize para concluir no servidor."
                 render_dropdown_entrega_abertos()
                 render_lista_entrega()
                 marcar_movimento_liberado_para_coleta(int(mid), False)
@@ -4808,7 +5188,7 @@ def main(page: ft.Page):
         except Exception as ex:
             toast(str(ex), error=True)
 
-    btn_finalizar.on_click = on_finalizar_entrega
+    btn_finalizar.on_click = lambda e: executar_operacao_ui(on_finalizar_entrega, e)
 
     entrega_view = criar_aba_rolavel(
         [
@@ -5701,6 +6081,10 @@ def main(page: ft.Page):
                 historico_solicitacoes_state["usando_cache"] = True
                 historico_solicitacoes_state["erro"] = formatar_erro_historico_solicitacoes(ex)
             historico_solicitacoes_state["carregado"] = True
+        registrar_assinatura_auto_refresh(
+            "historico_solicitacoes_admin",
+            historico_solicitacoes_state["solicitacoes_servidor"],
+        )
 
         solicitacoes = list(historico_solicitacoes_state["solicitacoes_servidor"] or [])
         solicitacoes = aplicar_filtro_nome_historico_solicitacoes(solicitacoes)
@@ -5879,6 +6263,10 @@ def main(page: ft.Page):
                 historico_state["movimentos_servidor"] = []
                 historico_state["usando_cache"] = True
             historico_state["carregado"] = True
+        registrar_assinatura_auto_refresh(
+            "historico_movimentos",
+            historico_state["movimentos_servidor"],
+        )
 
         usando_cache = historico_state["usando_cache"]
         movimentos = listar_historico_offline_local() + list(historico_state["movimentos_servidor"] or [])
@@ -6393,6 +6781,7 @@ def main(page: ft.Page):
     # ============================================================
     def montar_app_pos_login():
         parar_auto_refresh_solicitacoes()
+        parar_auto_refresh_telas()
         page.controls.clear()
         carregar_config_historico_supervisor()
         atualizar_controle_historico_supervisor()
@@ -6641,6 +7030,7 @@ def main(page: ft.Page):
             page.add(nav)
             go_jardineiro(0)
 
+        iniciar_auto_refresh_telas()
         page.update()
 
     # ============================================================
