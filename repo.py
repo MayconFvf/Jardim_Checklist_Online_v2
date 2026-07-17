@@ -68,6 +68,9 @@ DEFAULT_RETRY_BACKOFFS = (1, 2, 4)
 API_FAILOVER_TTL_SECONDS = max(1, int(os.getenv("API_FAILOVER_TTL_SECONDS", "300")))
 FRIENDLY_RETRY_MESSAGE = "Falha temporária de conexão. Tentando novamente..."
 FRIENDLY_CONNECTION_ERROR = "Não foi possível conectar ao servidor. Tente novamente em instantes."
+MOVIMENTACAO_FERRAMENTA_CONNECTION_ERROR = (
+    "A movimentação de ferramenta exige conexão com o servidor para evitar conflito de estoque."
+)
 TEMPORARY_NETWORK_EXCEPTIONS = (
     requests.exceptions.SSLError,
     requests.exceptions.ConnectionError,
@@ -318,6 +321,9 @@ def _queue_http_request(method: str, url: str, *, json=None, params=None, header
     if not OFFLINE_QUEUE_CB:
         return
 
+    queued_headers = dict(headers or {})
+    for header_name in ("authorization", "x-user-id", "x-role", "x-username"):
+        queued_headers.pop(header_name, None)
     OFFLINE_QUEUE_CB(
         {
             "kind": "http",
@@ -325,8 +331,9 @@ def _queue_http_request(method: str, url: str, *, json=None, params=None, header
             "url": _normalize_api_url(url),
             "json": json,
             "params": params,
-            "headers": headers,
+            "headers": queued_headers,
             "timeout": timeout,
+            "queued_by_user_id": AUTH_CONTEXT.get("id"),
         }
     )
 
@@ -335,7 +342,8 @@ def _can_queue_request(method: str, url: str) -> bool:
     method = (method or "GET").upper()
     if method not in WRITE_METHODS:
         return False
-    if str(url or "").rstrip("/").endswith("/login"):
+    normalized_url = str(url or "").rstrip("/")
+    if normalized_url.endswith("/login") or "/usuarios" in normalized_url:
         return False
     return True
 
@@ -359,6 +367,8 @@ def safe_request(
     method = (method or "GET").upper()
     max_attempts = max(1, int(max_attempts or 1))
     retry_backoffs = tuple(retry_backoffs or DEFAULT_RETRY_BACKOFFS)
+    if method in WRITE_METHODS and not (json or {}).get("idempotency_key"):
+        max_attempts = 1
     candidate_urls = _build_candidate_urls(url)
 
     for index, candidate_url in enumerate(candidate_urls):
@@ -499,6 +509,13 @@ def _sync_http_item(item: dict):
 
     if method == "GET" or str(url).rstrip("/").endswith("/login"):
         return True, None
+    queued_by_user_id = current.get("queued_by_user_id")
+    if not queued_by_user_id:
+        current["last_error"] = "Pendência antiga sem identificação do usuário responsável."
+        return False, current
+    if int(queued_by_user_id) != int(AUTH_CONTEXT.get("id") or 0):
+        current["last_error"] = "A pendência pertence a outra sessão autenticada."
+        return False, current
 
     try:
         r = _request_no_queue(
@@ -506,7 +523,7 @@ def _sync_http_item(item: dict):
             url,
             json=current.get("json"),
             params=current.get("params"),
-            headers=current.get("headers"),
+            headers={**(current.get("headers") or {}), **_headers(None)},
             timeout=int(current.get("timeout") or DEFAULT_TIMEOUT),
         )
     except (requests.RequestException, TemporaryConnectionError):
@@ -514,6 +531,8 @@ def _sync_http_item(item: dict):
 
     if 200 <= r.status_code < 300:
         return True, None
+    if r.status_code == 401:
+        _raise_for_api(r)
 
     detail = _detail_text(r).lower()
     if r.status_code == 400 and method == "POST":
@@ -717,6 +736,15 @@ def _sync_movimento_save_and_finalize(item: dict):
 
 
 def sync_offline_item(item: dict):
+    current = dict(item or {})
+    queued_by_user_id = current.get("queued_by_user_id")
+    if not queued_by_user_id:
+        current["last_error"] = "Pendência antiga sem identificação do usuário responsável."
+        return False, current
+    if int(queued_by_user_id) != int(AUTH_CONTEXT.get("id") or 0):
+        current["last_error"] = "A pendência pertence a outra sessão autenticada."
+        return False, current
+
     kind = item.get("kind") or "http"
 
     if kind == "http":
@@ -730,7 +758,7 @@ def sync_offline_item(item: dict):
     if kind == "movimento_save_and_finalize":
         return _sync_movimento_save_and_finalize(item)
 
-    return False, item
+    return False, current
 
 
 # =========================
@@ -775,6 +803,38 @@ def criar_usuario(username: str, senha: str, role: str = "SUPERVISOR", user_admi
 def listar_usuarios(user_admin: dict | None = None) -> list[dict]:
     r = _request("GET", f"{API_BASE_URL}/usuarios", headers=_headers(user_admin))
     return _raise_for_api(r)
+
+
+def listar_responsaveis_ativos(user: dict | None = None) -> list[dict]:
+    """Lista responsáveis elegíveis para movimentação online sem usar fila offline."""
+    try:
+        r = _request_no_queue(
+            "GET",
+            f"{API_BASE_URL}/responsaveis/ativos",
+            headers=_headers(user),
+        )
+        if getattr(r, "status_code", None) == 404:
+            r = _request_no_queue(
+                "GET",
+                f"{API_BASE_URL}/jardineiros/ativos",
+                headers=_headers(user),
+            )
+    except TemporaryConnectionError:
+        raise Exception(MOVIMENTACAO_FERRAMENTA_CONNECTION_ERROR) from None
+    return _raise_for_api(r) or []
+
+
+def listar_jardineiros_ativos(user: dict | None = None) -> list[dict]:
+    """Lista somente responsáveis elegíveis para uma transferência online."""
+    try:
+        r = _request_no_queue(
+            "GET",
+            f"{API_BASE_URL}/jardineiros/ativos",
+            headers=_headers(user),
+        )
+    except TemporaryConnectionError:
+        raise Exception(MOVIMENTACAO_FERRAMENTA_CONNECTION_ERROR) from None
+    return _raise_for_api(r) or []
 
 
 def set_usuario_ativo(user_id: int, ativo: int, user_admin: dict | None = None) -> bool:
@@ -1192,6 +1252,53 @@ def reabrir_entrega(movimento_id: int, user: dict | None = None) -> dict:
     except TemporaryConnectionError:
         raise Exception("Sem conexão para reabrir a entrega agora. Tente novamente com internet.") from None
     return _raise_for_api(r)
+
+
+def movimentar_ferramenta(
+    movimento_id: int,
+    ferramenta_id: int,
+    tipo_movimentacao: str,
+    quantidade: int,
+    *,
+    novo_responsavel_id: int | None = None,
+    destino_novo: str | None = None,
+    observacao: str | None = None,
+    idempotency_key: str | None = None,
+    user: dict | None = None,
+) -> dict:
+    """Executa uma movimentação individual sem permitir fila offline."""
+    chave = (idempotency_key or "").strip()
+    if not chave:
+        raise ValueError("A chave de idempotência da movimentação é obrigatória.")
+
+    payload = {
+        "tipo_movimentacao": (tipo_movimentacao or "").strip().upper(),
+        "quantidade": int(quantidade),
+        "novo_responsavel_id": (
+            int(novo_responsavel_id) if novo_responsavel_id is not None else None
+        ),
+        "destino_novo": (destino_novo or "").strip() or None,
+        "observacao": (observacao or "").strip() or None,
+        "idempotency_key": chave,
+    }
+    try:
+        r = _request_no_queue(
+            "POST",
+            (
+                f"{API_BASE_URL}/movimentos/{int(movimento_id)}"
+                f"/itens/{int(ferramenta_id)}/movimentar"
+            ),
+            json=payload,
+            headers=_headers(user),
+        )
+    except TemporaryConnectionError:
+        raise Exception(MOVIMENTACAO_FERRAMENTA_CONNECTION_ERROR) from None
+
+    data = _raise_for_api(r)
+    if is_offline_queued(data):
+        # Defesa adicional: _request_no_queue nunca deve produzir esse sentinela.
+        raise Exception(MOVIMENTACAO_FERRAMENTA_CONNECTION_ERROR)
+    return data or {}
 
 
 def registrar_evento_movimento(

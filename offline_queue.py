@@ -1,11 +1,13 @@
 import json
 import os
+import threading
 
 # offline_queue.py - COMPATIVEL (sem depender so de page.client_storage)
 
 _STORAGE_KEY = "offline_queue_items"
 _STORAGE_FILE = os.path.join(os.path.dirname(__file__), "offline_queue_store.json")
 _mem_fallback = {"items": []}  # fallback em memoria (se nao tiver storage)
+_STORAGE_LOCK = threading.RLock()
 
 
 def _has_client_storage(page) -> bool:
@@ -68,37 +70,62 @@ def _set_raw(page, value):
 
 
 def get_all(page):
-    raw = _get_raw(page)
-    if not raw:
-        return []
-    if isinstance(raw, list):
-        return raw
-    if isinstance(raw, str):
-        try:
-            data = json.loads(raw)
-            if isinstance(data, list):
-                return data
-        except Exception:
+    with _STORAGE_LOCK:
+        raw = _get_raw(page)
+        if not raw:
             return []
-    # se vier qualquer coisa estranha, tenta normalizar
-    return []
+        if isinstance(raw, list):
+            return raw
+        if isinstance(raw, str):
+            try:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    return data
+            except Exception:
+                return []
+        # se vier qualquer coisa estranha, tenta normalizar
+        return []
 
 
 def enqueue(page, payload: dict):
-    fila = get_all(page)
-    fila.append(payload)
-    _set_raw(page, fila)
+    with _STORAGE_LOCK:
+        fila = get_all(page)
+        fila.append(payload)
+        _set_raw(page, fila)
 
 
 def set_all(page, items: list[dict]):
-    _set_raw(page, list(items or []))
+    with _STORAGE_LOCK:
+        _set_raw(page, list(items or []))
 
 
 def count(page) -> int:
     return len(get_all(page))
 
 
+def get_legacy_items(page) -> list[dict]:
+    return [
+        item
+        for item in get_all(page)
+        if isinstance(item, dict) and not item.get("queued_by_user_id")
+    ]
+
+
+def remove_legacy_items(page) -> int:
+    with _STORAGE_LOCK:
+        fila = get_all(page)
+        nova = [
+            item
+            for item in fila
+            if not isinstance(item, dict) or item.get("queued_by_user_id")
+        ]
+        removidos = len(fila) - len(nova)
+        _set_raw(page, nova)
+        return removidos
+
+
 def remove_indexes(page, indexes: set[int]):
-    fila = get_all(page)
-    nova = [item for i, item in enumerate(fila) if i not in indexes]
-    _set_raw(page, nova)
+    with _STORAGE_LOCK:
+        fila = get_all(page)
+        nova = [item for i, item in enumerate(fila) if i not in indexes]
+        _set_raw(page, nova)

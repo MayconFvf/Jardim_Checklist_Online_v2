@@ -235,6 +235,7 @@ async def safe_global_exception_handler(request: Request, exc: Exception):
 # =========================
 @app.on_event("startup")
 def startup():
+    _get_auth_secret()
     for attempt in range(1, STARTUP_DB_RETRIES + 1):
         print(f"[startup] inicializando banco tentativa {attempt}/{STARTUP_DB_RETRIES}")
         try:
@@ -273,7 +274,11 @@ def root():
 
 
 @app.get("/health/db-target")
-def health_db_target():
+def health_db_target(
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    require_admin(require_user(x_user_id, x_role))
     db_url = resolve_database_url()
     parsed = urlparse(db_url)
     host = (parsed.hostname or "").strip().lower()
@@ -381,6 +386,15 @@ class MovimentoEventoIn(BaseModel):
     detalhes: str | None = None
 
 
+class MovimentarFerramentaIn(BaseModel):
+    tipo_movimentacao: str
+    quantidade: int
+    idempotency_key: str
+    novo_responsavel_id: int | None = None
+    destino_novo: str | None = None
+    observacao: str | None = None
+
+
 class RegularizarIn(BaseModel):
     qtd_entregue: int | None = None
     observacao: str | None = None
@@ -406,25 +420,45 @@ def obter_ferramenta_por_id(fid: int):
         return cur.fetchone()
 
 
+def _saldo_vinculado_item(item: dict | None) -> int:
+    item = item or {}
+    return (
+        int(item.get("qtd_coletada") or 0)
+        + int(item.get("qtd_transferida_entrada") or 0)
+        - int(item.get("qtd_entregue") or 0)
+        - int(item.get("qtd_transferida_saida") or 0)
+    )
+
+
 def calcular_qtd_em_aberto(ferramenta_id: int, ignorar_movimento_id: int | None = None) -> int:
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
 
         if ignorar_movimento_id is None:
             cur.execute("""
-                SELECT COALESCE(SUM(mi.qtd_coletada - mi.qtd_entregue), 0) AS em_aberto
+                SELECT COALESCE(SUM(GREATEST(
+                    mi.qtd_coletada
+                    + COALESCE(mi.qtd_transferida_entrada, 0)
+                    - mi.qtd_entregue
+                    - COALESCE(mi.qtd_transferida_saida, 0)
+                , 0)), 0) AS em_aberto
                 FROM movimentos_itens mi
                 JOIN movimentos m ON m.id = mi.movimento_id
                 WHERE mi.ferramenta_id=%s
-                  AND m.status='ABERTO'
+                  AND m.status IN ('ABERTO', 'PENDENTE')
             """, (ferramenta_id,))
         else:
             cur.execute("""
-                SELECT COALESCE(SUM(mi.qtd_coletada - mi.qtd_entregue), 0) AS em_aberto
+                SELECT COALESCE(SUM(GREATEST(
+                    mi.qtd_coletada
+                    + COALESCE(mi.qtd_transferida_entrada, 0)
+                    - mi.qtd_entregue
+                    - COALESCE(mi.qtd_transferida_saida, 0)
+                , 0)), 0) AS em_aberto
                 FROM movimentos_itens mi
                 JOIN movimentos m ON m.id = mi.movimento_id
                 WHERE mi.ferramenta_id=%s
-                  AND m.status='ABERTO'
+                  AND m.status IN ('ABERTO', 'PENDENTE')
                   AND m.id <> %s
             """, (ferramenta_id, ignorar_movimento_id))
 
@@ -453,13 +487,23 @@ def criar_alerta_admin(tipo: str, movimento_id: int, jardineiro_nome: str, mensa
 TIPOS_EVENTO_MOVIMENTO = {
     "SOLICITACAO_CRIADA",
     "SOLICITACAO_APROVADA",
+    "PEDIDO_CRIADO",
     "ENTREGA_INICIADA",
     "ENTREGA_FINALIZADA",
     "COLETA_INICIADA",
     "COLETA_FINALIZADA",
     "PEDIDO_REABERTO",
     "PEDIDO_EDITADO",
+    "ITEM_ADICIONADO",
+    "ITEM_REMOVIDO",
+    "QUANTIDADE_ITEM_ALTERADA",
+    "STATUS_RECALCULADO",
     "REGULARIZACAO_ITEM",
+    "FERRAMENTA_TRANSFERIDA",
+    "FERRAMENTA_DEVOLVIDA_PARCIAL",
+    "DESTINO_FERRAMENTA_ALTERADO",
+    "RESPONSAVEL_FERRAMENTA_ALTERADO",
+    "FERRAMENTA_RECEBIDA_TRANSFERENCIA",
 }
 
 
@@ -498,6 +542,8 @@ def _row_to_evento_movimento(row) -> dict:
         "usuario_nome": row[4],
         "criado_em": row[5],
         "detalhes": row[6],
+        "ferramenta_evento_id": row[7] if len(row) > 7 else None,
+        "usuario_role": row[8] if len(row) > 8 else None,
     }
 
 
@@ -509,16 +555,19 @@ def _registrar_evento_movimento_tx(
     detalhes: str | None = None,
     *,
     somente_se_nao_existir: bool = False,
+    ferramenta_evento_id: int | None = None,
 ) -> dict:
     tipo = _normalizar_tipo_evento_movimento(tipo_evento)
     usuario_id = int(user.get("id") or 0) if user and user.get("id") else None
     usuario_nome = (user.get("username") or f"Usuario {usuario_id or '-'}").strip()
+    usuario_role = (user.get("role") or "").strip().upper() or None
     detalhes_limpos = (detalhes or "").strip() or None
 
     if somente_se_nao_existir:
         cur.execute(
             """
-            SELECT id, movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes
+            SELECT id, movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes,
+                   ferramenta_evento_id, usuario_role
             FROM movimentos_eventos
             WHERE movimento_id=%s AND tipo_evento=%s
             ORDER BY id ASC
@@ -533,12 +582,22 @@ def _registrar_evento_movimento_tx(
     cur.execute(
         """
         INSERT INTO movimentos_eventos (
-            movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes
+            movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes,
+            ferramenta_evento_id, usuario_role
         )
-        VALUES (%s, %s, %s, %s, NOW(), %s)
-        RETURNING id, movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes
+        VALUES (%s, %s, %s, %s, NOW(), %s, %s, %s)
+        RETURNING id, movimento_id, tipo_evento, usuario_id, usuario_nome, criado_em, detalhes,
+                  ferramenta_evento_id, usuario_role
         """,
-        (movimento_id, tipo, usuario_id, usuario_nome, detalhes_limpos),
+        (
+            movimento_id,
+            tipo,
+            usuario_id,
+            usuario_nome,
+            detalhes_limpos,
+            ferramenta_evento_id,
+            usuario_role,
+        ),
     )
     return _row_to_evento_movimento(cur.fetchone())
 
@@ -580,6 +639,160 @@ def _append_evento_movimento_tx(
         detalhes or evento_limpo,
     )
     return texto_evento
+
+
+def _normalizar_destino_movimentacao(destino: str | None) -> str:
+    return " ".join((destino or "").strip().lower().split())
+
+
+def _buscar_evento_ferramenta_por_idempotencia_tx(cur, idempotency_key: str):
+    cur.execute(
+        """
+        SELECT *
+        FROM movimentos_ferramentas_eventos
+        WHERE idempotency_key=%s
+        LIMIT 1
+        """,
+        (idempotency_key,),
+    )
+    return cur.fetchone()
+
+
+def _resposta_evento_ferramenta(evento: dict, *, idempotente: bool) -> dict:
+    return {
+        "ok": True,
+        "idempotente": bool(idempotente),
+        "evento_id": int(evento["id"]),
+        "idempotency_key": evento.get("idempotency_key"),
+        "tipo_evento": evento.get("tipo_evento"),
+        "tipo_movimentacao": evento.get("tipo_movimentacao"),
+        "movimento_origem_id": int(evento["movimento_origem_id"]),
+        "movimento_destino_id": (
+            int(evento["movimento_destino_id"])
+            if evento.get("movimento_destino_id") is not None
+            else None
+        ),
+        "ferramenta_id": int(evento["ferramenta_id"]),
+        "quantidade": int(evento["quantidade"]),
+        "usuario_executor_id": int(evento["usuario_executor_id"]),
+        "usuario_executor_nome": evento.get("usuario_executor_nome"),
+        "usuario_executor_role": evento.get("usuario_executor_role"),
+        "destino_anterior": evento.get("destino_anterior"),
+        "destino_novo": evento.get("destino_novo"),
+    }
+
+
+def _buscar_movimento_compativel_tx(
+    cur,
+    *,
+    responsavel_id: int | None,
+    responsavel_nome: str,
+    ferramenta_id: int,
+    destino: str | None,
+    excluir_movimento_id: int | None = None,
+):
+    cur.execute(
+        """
+        SELECT
+            m.id,
+            m.jardineiro_id,
+            m.jardineiro_nome,
+            mi.id AS item_id,
+            mi.destino_atual AS item_destino
+        FROM movimentos m
+        LEFT JOIN movimentos_itens mi
+               ON mi.movimento_id=m.id AND mi.ferramenta_id=%s
+        WHERE m.status='ABERTO'
+          AND (%s IS NULL OR m.id<>%s)
+          AND (
+                EXISTS (
+                    SELECT 1
+                    FROM movimentos_eventos me_ativo
+                    WHERE me_ativo.movimento_id=m.id
+                      AND me_ativo.tipo_evento='ENTREGA_FINALIZADA'
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM movimentos_ferramentas_eventos mfe_ativo
+                    WHERE mfe_ativo.movimento_destino_id=m.id
+                )
+          )
+          AND (
+                (%s IS NOT NULL AND m.jardineiro_id=%s)
+                OR (
+                    m.jardineiro_id IS NULL
+                    AND LOWER(BTRIM(m.jardineiro_nome))=LOWER(BTRIM(%s))
+                )
+          )
+        ORDER BY m.id DESC
+        FOR UPDATE OF m
+        """,
+        (
+            ferramenta_id,
+            excluir_movimento_id,
+            excluir_movimento_id,
+            responsavel_id,
+            responsavel_id,
+            responsavel_nome,
+        ),
+    )
+    destino_normalizado = _normalizar_destino_movimentacao(destino)
+    for movimento in cur.fetchall() or []:
+        if movimento.get("item_id") is None:
+            return movimento
+        if _normalizar_destino_movimentacao(movimento.get("item_destino")) == destino_normalizado:
+            return movimento
+    return None
+
+
+def _criar_movimento_destino_tx(
+    cur,
+    *,
+    responsavel_id: int | None,
+    responsavel_nome: str,
+    user: dict,
+) -> int:
+    cur.execute(
+        """
+        INSERT INTO movimentos (
+            jardineiro_nome, jardineiro_id, dt_coleta, status,
+            supervisor_id, supervisor_nome
+        )
+        VALUES (%s, %s, NOW(), 'ABERTO', %s, %s)
+        RETURNING id
+        """,
+        (responsavel_nome, responsavel_id, user["id"], user["username"]),
+    )
+    row = cur.fetchone()
+    return int(row["id"] if hasattr(row, "get") else row[0])
+
+
+def _adicionar_entrada_transferida_tx(
+    cur,
+    *,
+    movimento_id: int,
+    ferramenta_id: int,
+    quantidade: int,
+    destino: str | None,
+) -> dict:
+    cur.execute(
+        """
+        INSERT INTO movimentos_itens (
+            movimento_id, ferramenta_id, qtd_coletada,
+            qtd_transferida_entrada, qtd_entregue, qtd_transferida_saida,
+            status_item, destino_atual
+        )
+        VALUES (%s, %s, 0, %s, 0, 0, 'PENDENTE', %s)
+        ON CONFLICT (movimento_id, ferramenta_id)
+        DO UPDATE SET
+            qtd_transferida_entrada =
+                movimentos_itens.qtd_transferida_entrada + EXCLUDED.qtd_transferida_entrada
+        RETURNING qtd_coletada, qtd_transferida_entrada, qtd_entregue,
+                  qtd_transferida_saida, destino_atual
+        """,
+        (movimento_id, ferramenta_id, quantidade, destino),
+    )
+    return cur.fetchone()
 
 
 def expirar_solicitacoes_vencidas(force: bool = False):
@@ -675,22 +888,32 @@ def _calcular_qtd_em_aberto_tx(cur, ferramenta_id: int, ignorar_movimento_id: in
     if ignorar_movimento_id is None:
         cur.execute(
             """
-            SELECT COALESCE(SUM(mi.qtd_coletada - mi.qtd_entregue), 0) AS em_aberto
+            SELECT COALESCE(SUM(GREATEST(
+                mi.qtd_coletada
+                + COALESCE(mi.qtd_transferida_entrada, 0)
+                - mi.qtd_entregue
+                - COALESCE(mi.qtd_transferida_saida, 0)
+            , 0)), 0) AS em_aberto
             FROM movimentos_itens mi
             JOIN movimentos m ON m.id = mi.movimento_id
             WHERE mi.ferramenta_id=%s
-              AND m.status='ABERTO'
+              AND m.status IN ('ABERTO', 'PENDENTE')
             """,
             (ferramenta_id,),
         )
     else:
         cur.execute(
             """
-            SELECT COALESCE(SUM(mi.qtd_coletada - mi.qtd_entregue), 0) AS em_aberto
+            SELECT COALESCE(SUM(GREATEST(
+                mi.qtd_coletada
+                + COALESCE(mi.qtd_transferida_entrada, 0)
+                - mi.qtd_entregue
+                - COALESCE(mi.qtd_transferida_saida, 0)
+            , 0)), 0) AS em_aberto
             FROM movimentos_itens mi
             JOIN movimentos m ON m.id = mi.movimento_id
             WHERE mi.ferramenta_id=%s
-              AND m.status='ABERTO'
+              AND m.status IN ('ABERTO', 'PENDENTE')
               AND m.id <> %s
             """,
             (ferramenta_id, ignorar_movimento_id),
@@ -865,7 +1088,12 @@ def login(data: LoginIn):
 # FERRAMENTAS
 # =========================
 @app.get("/ferramentas")
-def get_ferramentas(ativas_only: bool = True):
+def get_ferramentas(
+    ativas_only: bool = True,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    require_user(x_user_id, x_role)
     expirar_solicitacoes_vencidas()
 
     with get_conn() as conn:
@@ -1075,6 +1303,48 @@ def desativar_ferr(
 # =========================
 # USUÁRIOS (ADMIN)
 # =========================
+@app.get("/responsaveis/ativos")
+def listar_responsaveis_ativos(
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT id, username, role
+            FROM usuarios
+            WHERE role IN ('SUPERVISOR', 'JARDINEIRO') AND ativo=1
+            ORDER BY LOWER(username), id
+            """
+        )
+        return cur.fetchall()
+
+
+@app.get("/jardineiros/ativos")
+def listar_jardineiros_ativos(
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT id, username, role, ativo
+            FROM usuarios
+            WHERE role='JARDINEIRO' AND ativo=1
+            ORDER BY username
+            """
+        )
+        return cur.fetchall()
+
+
 @app.get("/usuarios")
 def get_usuarios(
     x_user_id: int | None = Header(default=None),
@@ -1748,10 +2018,14 @@ def aprovar_solicitacao(
             """
             SELECT 1
             FROM movimentos
-            WHERE status='ABERTO' AND jardineiro_nome=%s
+            WHERE status='ABERTO'
+              AND (
+                    jardineiro_id=%s
+                    OR LOWER(BTRIM(jardineiro_nome))=LOWER(BTRIM(%s))
+              )
             LIMIT 1
             """,
-            (sol["jardineiro_nome"],),
+            (int(sol["jardineiro_id"]), sol["jardineiro_nome"]),
         )
         if cur.fetchone():
             raise HTTPException(status_code=400, detail="Esse jardineiro já possui movimento aberto.")
@@ -1809,10 +2083,14 @@ def aprovar_solicitacao(
             """
             SELECT 1
             FROM movimentos
-            WHERE status='ABERTO' AND jardineiro_nome=%s
+            WHERE status='ABERTO'
+              AND (
+                    jardineiro_id=%s
+                    OR LOWER(BTRIM(jardineiro_nome))=LOWER(BTRIM(%s))
+              )
             LIMIT 1
             """,
-            (sol["jardineiro_nome"],),
+            (int(sol["jardineiro_id"]), sol["jardineiro_nome"]),
         )
         if cur2.fetchone():
             raise HTTPException(status_code=400, detail="Esse jardineiro ja possui movimento aberto.")
@@ -1852,12 +2130,16 @@ def aprovar_solicitacao(
 
         cur2.execute(
             """
-            INSERT INTO movimentos (jardineiro_nome, dt_coleta, status, supervisor_id, supervisor_nome, observacao, solicitacao_id)
-            VALUES (%s, NOW(), 'ABERTO', %s, %s, %s, %s)
+            INSERT INTO movimentos (
+                jardineiro_nome, jardineiro_id, dt_coleta, status,
+                supervisor_id, supervisor_nome, observacao, solicitacao_id
+            )
+            VALUES (%s, %s, NOW(), 'ABERTO', %s, %s, %s, %s)
             RETURNING id
             """,
             (
                 sol["jardineiro_nome"],
+                int(sol["jardineiro_id"]),
                 user["id"],
                 user["username"],
                 None,
@@ -1885,10 +2167,19 @@ def aprovar_solicitacao(
         for it in itens:
             cur2.execute(
                 """
-                INSERT INTO movimentos_itens (movimento_id, ferramenta_id, qtd_coletada, qtd_entregue, status_item)
-                VALUES (%s, %s, %s, 0, 'PENDENTE')
+                INSERT INTO movimentos_itens (
+                    movimento_id, ferramenta_id, qtd_coletada,
+                    qtd_transferida_entrada, qtd_entregue, qtd_transferida_saida,
+                    status_item, destino_atual
+                )
+                VALUES (%s, %s, %s, 0, 0, 0, 'PENDENTE', %s)
                 """,
-                (movimento_id, int(it["ferramenta_id"]), int(it["qtd_solicitada"] or 0)),
+                (
+                    movimento_id,
+                    int(it["ferramenta_id"]),
+                    int(it["qtd_solicitada"] or 0),
+                    (sol.get("local_obra") or "").strip() or None,
+                ),
             )
 
         cur2.execute(
@@ -1940,8 +2231,31 @@ def criar_movimento(
         cur = conn.cursor(cursor_factory=RealDictCursor)
 
         cur.execute(
-            "SELECT 1 FROM movimentos WHERE status='ABERTO' AND jardineiro_nome=%s LIMIT 1",
-            (jard,),
+            """
+            SELECT id
+            FROM usuarios
+            WHERE LOWER(BTRIM(username))=LOWER(BTRIM(%s))
+              AND role='JARDINEIRO'
+            ORDER BY CASE WHEN username=%s THEN 0 ELSE 1 END, id
+            LIMIT 1
+            """,
+            (jard, jard),
+        )
+        jardineiro_usuario = cur.fetchone()
+        jardineiro_id = int(jardineiro_usuario["id"]) if jardineiro_usuario else None
+
+        cur.execute(
+            """
+            SELECT 1
+            FROM movimentos
+            WHERE status='ABERTO'
+              AND (
+                    (%s IS NOT NULL AND jardineiro_id=%s)
+                    OR LOWER(BTRIM(jardineiro_nome))=LOWER(BTRIM(%s))
+              )
+            LIMIT 1
+            """,
+            (jardineiro_id, jardineiro_id, jard),
         )
         if cur.fetchone():
             raise HTTPException(status_code=400, detail="Já existe um movimento ABERTO para esse jardineiro.")
@@ -1949,11 +2263,14 @@ def criar_movimento(
         cur2 = conn.cursor()
         cur2.execute(
             """
-            INSERT INTO movimentos (jardineiro_nome, dt_coleta, status, supervisor_id, supervisor_nome)
-            VALUES (%s, NOW(), 'ABERTO', %s, %s)
+            INSERT INTO movimentos (
+                jardineiro_nome, jardineiro_id, dt_coleta, status,
+                supervisor_id, supervisor_nome
+            )
+            VALUES (%s, %s, NOW(), 'ABERTO', %s, %s)
             RETURNING id
             """,
-            (jard, user["id"], user["username"]),
+            (jard, jardineiro_id, user["id"], user["username"]),
         )
 
         row = cur2.fetchone()
@@ -1963,9 +2280,9 @@ def criar_movimento(
         _registrar_evento_movimento_tx(
             cur2,
             movimento_id,
-            "ENTREGA_INICIADA",
+            "PEDIDO_CRIADO",
             user,
-            f"Entrega manual iniciada para {jard}.",
+            f"Pedido criado para {jard}.",
         )
         conn.commit()
         return {"id": movimento_id}
@@ -1981,7 +2298,7 @@ def listar_movimentos_abertos(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             """
-            SELECT id, jardineiro_nome, dt_coleta, supervisor_nome
+            SELECT id, jardineiro_id, jardineiro_nome, dt_coleta, supervisor_nome
             FROM movimentos
             WHERE status='ABERTO'
             ORDER BY id DESC
@@ -2096,16 +2413,45 @@ def listar_eventos_movimento(
         cur.execute(
             """
             SELECT
-                id,
-                movimento_id,
-                tipo_evento,
-                usuario_id,
-                usuario_nome,
-                criado_em,
-                detalhes
-            FROM movimentos_eventos
-            WHERE movimento_id=%s
-            ORDER BY criado_em ASC, id ASC
+                me.id,
+                me.movimento_id,
+                me.tipo_evento,
+                me.usuario_id,
+                me.usuario_nome,
+                me.usuario_role,
+                me.criado_em,
+                me.detalhes,
+                me.ferramenta_evento_id,
+                CASE
+                    WHEN mfe.id IS NULL THEN NULL
+                    ELSE json_build_object(
+                        'id', mfe.id,
+                        'idempotency_key', mfe.idempotency_key,
+                        'movimento_origem_id', mfe.movimento_origem_id,
+                        'movimento_destino_id', mfe.movimento_destino_id,
+                        'ferramenta_id', mfe.ferramenta_id,
+                        'ferramenta_nome', mfe.ferramenta_nome,
+                        'tipo_evento', mfe.tipo_evento,
+                        'tipo_movimentacao', mfe.tipo_movimentacao,
+                        'quantidade', mfe.quantidade,
+                        'responsavel_anterior_id', mfe.responsavel_anterior_id,
+                        'responsavel_anterior_nome', mfe.responsavel_anterior_nome,
+                        'responsavel_novo_id', mfe.responsavel_novo_id,
+                        'responsavel_novo_nome', mfe.responsavel_novo_nome,
+                        'destino_anterior', mfe.destino_anterior,
+                        'destino_novo', mfe.destino_novo,
+                        'usuario_executor_id', mfe.usuario_executor_id,
+                        'usuario_executor_nome', mfe.usuario_executor_nome,
+                        'usuario_executor_role', mfe.usuario_executor_role,
+                        'observacao', mfe.observacao,
+                        'criado_em', mfe.criado_em
+                    )
+                END AS ferramenta_evento
+            FROM movimentos_eventos me
+            LEFT JOIN movimentos_ferramentas_eventos mfe
+                   ON mfe.id=me.ferramenta_evento_id
+            WHERE me.movimento_id=%s
+            ORDER BY me.criado_em ASC, me.id ASC
             """,
             (movimento_id,),
         )
@@ -2134,6 +2480,7 @@ def listar_movimentos_finalizados(
             """
             SELECT
                 id,
+                jardineiro_id,
                 jardineiro_nome,
                 dt_coleta,
                 dt_entrega,
@@ -2184,9 +2531,16 @@ def listar_itens_movimento(
                 mi.movimento_id,
                 mi.ferramenta_id,
                 mi.qtd_coletada,
+                mi.qtd_transferida_entrada,
                 mi.qtd_entregue,
+                mi.qtd_transferida_saida,
+                (
+                    mi.qtd_coletada + COALESCE(mi.qtd_transferida_entrada, 0)
+                    - mi.qtd_entregue - COALESCE(mi.qtd_transferida_saida, 0)
+                ) AS qtd_vinculada,
                 mi.status_item,
                 mi.obs_item,
+                mi.destino_atual,
                 mi.regularizado_em,
                 mi.regularizado_obs,
                 f.nome AS ferramenta_nome,
@@ -2199,6 +2553,415 @@ def listar_itens_movimento(
             (movimento_id,),
         )
         return cur.fetchall()
+
+
+@app.post("/movimentos/{movimento_id}/itens/{ferramenta_id}/movimentar")
+def movimentar_ferramenta_individual(
+    movimento_id: int,
+    ferramenta_id: int,
+    data: MovimentarFerramentaIn,
+    x_user_id: int | None = Header(default=None),
+    x_role: str | None = Header(default=None),
+):
+    user = require_user(x_user_id, x_role)
+    require_admin_or_supervisor(user)
+
+    tipo = (data.tipo_movimentacao or "").strip().upper()
+    tipos_validos = {
+        "TRANSFERIR",
+        "DEVOLVER_ESTOQUE",
+        "ALTERAR_DESTINO",
+        "ALTERAR_RESPONSAVEL_DESTINO",
+    }
+    if tipo not in tipos_validos:
+        raise HTTPException(status_code=400, detail="Tipo de movimentacao invalido.")
+
+    quantidade = int(data.quantidade or 0)
+    if quantidade <= 0:
+        raise HTTPException(status_code=400, detail="A quantidade deve ser maior que zero.")
+
+    idempotency_key = (data.idempotency_key or "").strip()
+    if not idempotency_key:
+        raise HTTPException(status_code=400, detail="Informe a chave de idempotencia da movimentacao.")
+    if len(idempotency_key) > 200:
+        raise HTTPException(status_code=400, detail="Chave de idempotencia invalida.")
+
+    observacao = (data.observacao or "").strip() or None
+    destino_informado = (data.destino_novo or "").strip() or None
+    if tipo == "DEVOLVER_ESTOQUE" and not observacao:
+        raise HTTPException(status_code=400, detail="A observacao e obrigatoria para devolver ao estoque.")
+    if tipo in ("ALTERAR_DESTINO", "ALTERAR_RESPONSAVEL_DESTINO") and not destino_informado:
+        raise HTTPException(status_code=400, detail="Informe o novo destino/local.")
+    if tipo in ("TRANSFERIR", "ALTERAR_RESPONSAVEL_DESTINO") and not data.novo_responsavel_id:
+        raise HTTPException(status_code=400, detail="Informe o novo responsavel.")
+    if tipo not in ("TRANSFERIR", "ALTERAR_RESPONSAVEL_DESTINO") and data.novo_responsavel_id is not None:
+        raise HTTPException(status_code=400, detail="Novo responsavel nao se aplica a esse tipo de movimentacao.")
+    if tipo == "DEVOLVER_ESTOQUE" and destino_informado is not None:
+        raise HTTPException(status_code=400, detail="Destino/local nao se aplica a devolucao ao estoque.")
+
+    def _validar_repeticao(evento_existente: dict):
+        conflito = (
+            int(evento_existente.get("movimento_origem_id") or 0) != int(movimento_id)
+            or int(evento_existente.get("ferramenta_id") or 0) != int(ferramenta_id)
+            or (evento_existente.get("tipo_movimentacao") or "").upper() != tipo
+            or int(evento_existente.get("quantidade") or 0) != quantidade
+            or int(evento_existente.get("usuario_executor_id") or 0) != int(user["id"])
+            or ((evento_existente.get("observacao") or "").strip() or None) != observacao
+        )
+        if tipo in ("TRANSFERIR", "ALTERAR_RESPONSAVEL_DESTINO"):
+            conflito = conflito or (
+                int(evento_existente.get("responsavel_novo_id") or 0)
+                != int(data.novo_responsavel_id or 0)
+            )
+        if destino_informado is not None:
+            conflito = conflito or (
+                _normalizar_destino_movimentacao(evento_existente.get("destino_novo"))
+                != _normalizar_destino_movimentacao(destino_informado)
+            )
+        if conflito:
+            raise HTTPException(
+                status_code=409,
+                detail="A chave de idempotencia ja foi usada com outro payload ou executor.",
+            )
+        return _resposta_evento_ferramenta(evento_existente, idempotente=True)
+
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+
+        evento_existente = _buscar_evento_ferramenta_por_idempotencia_tx(cur, idempotency_key)
+        if evento_existente:
+            return _validar_repeticao(evento_existente)
+
+        # Serializa repeticoes mesmo quando chegam simultaneamente em duas requisicoes.
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (idempotency_key,))
+        evento_existente = _buscar_evento_ferramenta_por_idempotencia_tx(cur, idempotency_key)
+        if evento_existente:
+            return _validar_repeticao(evento_existente)
+
+        # Uma movimentacao por ferramenta de cada vez evita duplicacao de saldo.
+        cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (73421, int(ferramenta_id)))
+
+        cur.execute(
+            """
+            SELECT id, jardineiro_id, jardineiro_nome, status
+            FROM movimentos
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (movimento_id,),
+        )
+        movimento_origem = cur.fetchone()
+        if not movimento_origem:
+            raise HTTPException(status_code=404, detail="Movimento de origem nao encontrado.")
+        if (movimento_origem.get("status") or "").upper() not in ("ABERTO", "PENDENTE"):
+            raise HTTPException(
+                status_code=400,
+                detail="Somente movimentos abertos ou pendentes podem movimentar ferramenta.",
+            )
+
+        cur.execute(
+            """
+            SELECT id, nome, ativo
+            FROM ferramentas
+            WHERE id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (ferramenta_id,),
+        )
+        ferramenta = cur.fetchone()
+        if not ferramenta:
+            raise HTTPException(status_code=404, detail="Ferramenta nao encontrada.")
+
+        cur.execute(
+            """
+            SELECT id, qtd_coletada, qtd_transferida_entrada, qtd_entregue,
+                   qtd_transferida_saida, destino_atual
+            FROM movimentos_itens
+            WHERE movimento_id=%s AND ferramenta_id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (movimento_id, ferramenta_id),
+        )
+        item_origem = cur.fetchone()
+        if not item_origem:
+            raise HTTPException(status_code=404, detail="Ferramenta nao vinculada ao movimento de origem.")
+
+        saldo_origem = _saldo_vinculado_item(item_origem)
+        if saldo_origem <= 0:
+            raise HTTPException(status_code=400, detail="Essa ferramenta nao possui saldo vinculado na origem.")
+        if quantidade > saldo_origem:
+            raise HTTPException(
+                status_code=400,
+                detail=f"A quantidade nao pode superar o saldo atual ({saldo_origem}).",
+            )
+
+        responsavel_anterior_id = movimento_origem.get("jardineiro_id")
+        responsavel_anterior_nome = (movimento_origem.get("jardineiro_nome") or "").strip()
+        if responsavel_anterior_id is None and responsavel_anterior_nome:
+            cur.execute(
+                """
+                SELECT id
+                FROM usuarios
+                WHERE LOWER(BTRIM(username))=LOWER(BTRIM(%s))
+                  AND role IN ('SUPERVISOR', 'JARDINEIRO')
+                  AND ativo=1
+                ORDER BY CASE WHEN role='SUPERVISOR' THEN 0 ELSE 1 END, id
+                LIMIT 2
+                FOR UPDATE
+                """,
+                (responsavel_anterior_nome,),
+            )
+            usuarios_origem = cur.fetchall()
+            if len(usuarios_origem) == 1:
+                usuario_origem = usuarios_origem[0]
+                responsavel_anterior_id = int(usuario_origem["id"])
+                cur.execute(
+                    "UPDATE movimentos SET jardineiro_id=%s WHERE id=%s AND jardineiro_id IS NULL",
+                    (responsavel_anterior_id, movimento_id),
+                )
+        if responsavel_anterior_id is not None:
+            responsavel_anterior_id = int(responsavel_anterior_id)
+
+        novo_responsavel = None
+        if tipo in ("TRANSFERIR", "ALTERAR_RESPONSAVEL_DESTINO"):
+            cur.execute(
+                """
+                SELECT id, username, role, ativo
+                FROM usuarios
+                WHERE id=%s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (int(data.novo_responsavel_id),),
+            )
+            novo_responsavel = cur.fetchone()
+            if not novo_responsavel:
+                raise HTTPException(status_code=404, detail="Novo responsavel nao encontrado.")
+            if int(novo_responsavel.get("ativo") or 0) != 1:
+                raise HTTPException(status_code=400, detail="O novo responsavel esta inativo.")
+            if (novo_responsavel.get("role") or "").upper() not in ("JARDINEIRO", "SUPERVISOR"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="O novo responsavel deve ser JARDINEIRO ou SUPERVISOR.",
+                )
+            if responsavel_anterior_id is not None and int(novo_responsavel["id"]) == responsavel_anterior_id:
+                raise HTTPException(status_code=400, detail="O novo responsavel deve ser diferente do atual.")
+
+        destino_anterior = (item_origem.get("destino_atual") or "").strip() or None
+        if tipo == "TRANSFERIR":
+            destino_resultante = destino_informado or destino_anterior
+        elif tipo in ("ALTERAR_DESTINO", "ALTERAR_RESPONSAVEL_DESTINO"):
+            destino_resultante = destino_informado
+            if _normalizar_destino_movimentacao(destino_resultante) == _normalizar_destino_movimentacao(destino_anterior):
+                raise HTTPException(status_code=400, detail="O novo destino deve ser diferente do destino atual.")
+        else:
+            destino_resultante = None
+
+        movimento_destino_id = None
+        item_destino = None
+        responsavel_novo_id = None
+        responsavel_novo_nome = None
+
+        if tipo == "DEVOLVER_ESTOQUE":
+            cur.execute(
+                """
+                UPDATE movimentos_itens
+                SET qtd_entregue=qtd_entregue+%s
+                WHERE id=%s
+                RETURNING qtd_coletada, qtd_transferida_entrada, qtd_entregue,
+                          qtd_transferida_saida, destino_atual
+                """,
+                (quantidade, int(item_origem["id"])),
+            )
+            item_origem_atualizado = cur.fetchone()
+            tipo_evento = "FERRAMENTA_DEVOLVIDA_PARCIAL"
+
+        elif tipo == "ALTERAR_DESTINO" and quantidade == saldo_origem:
+            cur.execute(
+                """
+                UPDATE movimentos_itens
+                SET destino_atual=%s
+                WHERE id=%s
+                RETURNING qtd_coletada, qtd_transferida_entrada, qtd_entregue,
+                          qtd_transferida_saida, destino_atual
+                """,
+                (destino_resultante, int(item_origem["id"])),
+            )
+            item_origem_atualizado = cur.fetchone()
+            responsavel_novo_id = responsavel_anterior_id
+            responsavel_novo_nome = responsavel_anterior_nome
+            tipo_evento = "DESTINO_FERRAMENTA_ALTERADO"
+
+        else:
+            if tipo == "ALTERAR_DESTINO":
+                responsavel_novo_id = responsavel_anterior_id
+                responsavel_novo_nome = responsavel_anterior_nome
+            else:
+                responsavel_novo_id = int(novo_responsavel["id"])
+                responsavel_novo_nome = (novo_responsavel.get("username") or "").strip()
+
+            movimento_compativel = _buscar_movimento_compativel_tx(
+                cur,
+                responsavel_id=responsavel_novo_id,
+                responsavel_nome=responsavel_novo_nome,
+                ferramenta_id=ferramenta_id,
+                destino=destino_resultante,
+                excluir_movimento_id=movimento_id,
+            )
+            if movimento_compativel:
+                movimento_destino_id = int(movimento_compativel["id"])
+            else:
+                movimento_destino_id = _criar_movimento_destino_tx(
+                    cur,
+                    responsavel_id=responsavel_novo_id,
+                    responsavel_nome=responsavel_novo_nome,
+                    user=user,
+                )
+
+            cur.execute(
+                """
+                UPDATE movimentos_itens
+                SET qtd_transferida_saida=qtd_transferida_saida+%s
+                WHERE id=%s
+                RETURNING qtd_coletada, qtd_transferida_entrada, qtd_entregue,
+                          qtd_transferida_saida, destino_atual
+                """,
+                (quantidade, int(item_origem["id"])),
+            )
+            item_origem_atualizado = cur.fetchone()
+            item_destino = _adicionar_entrada_transferida_tx(
+                cur,
+                movimento_id=movimento_destino_id,
+                ferramenta_id=ferramenta_id,
+                quantidade=quantidade,
+                destino=destino_resultante,
+            )
+
+            if tipo == "TRANSFERIR":
+                tipo_evento = "FERRAMENTA_TRANSFERIDA"
+            elif tipo == "ALTERAR_RESPONSAVEL_DESTINO":
+                tipo_evento = "RESPONSAVEL_FERRAMENTA_ALTERADO"
+            else:
+                tipo_evento = "DESTINO_FERRAMENTA_ALTERADO"
+
+        cur.execute(
+            """
+            INSERT INTO movimentos_ferramentas_eventos (
+                idempotency_key, movimento_origem_id, movimento_destino_id,
+                ferramenta_id, ferramenta_nome, tipo_evento, tipo_movimentacao,
+                quantidade, responsavel_anterior_id, responsavel_anterior_nome,
+                responsavel_novo_id, responsavel_novo_nome,
+                destino_anterior, destino_novo,
+                usuario_executor_id, usuario_executor_nome, usuario_executor_role, observacao
+            )
+            VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            RETURNING *
+            """,
+            (
+                idempotency_key,
+                movimento_id,
+                movimento_destino_id,
+                ferramenta_id,
+                ferramenta["nome"],
+                tipo_evento,
+                tipo,
+                quantidade,
+                responsavel_anterior_id,
+                responsavel_anterior_nome,
+                responsavel_novo_id,
+                responsavel_novo_nome,
+                destino_anterior,
+                destino_resultante,
+                int(user["id"]),
+                user["username"],
+                user["role"],
+                observacao,
+            ),
+        )
+        evento_ferramenta = cur.fetchone()
+        ferramenta_evento_id = int(evento_ferramenta["id"])
+
+        if tipo == "DEVOLVER_ESTOQUE":
+            detalhe_origem = (
+                f"{quantidade} unidade(s) de {ferramenta['nome']} devolvida(s) ao estoque "
+                f"por {responsavel_anterior_nome}. Observacao: {observacao}."
+            )
+        elif tipo == "ALTERAR_DESTINO":
+            detalhe_origem = (
+                f"Destino de {quantidade} unidade(s) de {ferramenta['nome']} alterado "
+                f"de {destino_anterior or '-'} para {destino_resultante}."
+            )
+        else:
+            detalhe_origem = (
+                f"{quantidade} unidade(s) de {ferramenta['nome']} transferida(s) de "
+                f"{responsavel_anterior_nome} para {responsavel_novo_nome}; "
+                f"movimento de destino #{movimento_destino_id}; destino {destino_resultante or '-'} ."
+            )
+        if observacao and tipo != "DEVOLVER_ESTOQUE":
+            detalhe_origem = f"{detalhe_origem} Observacao: {observacao}."
+
+        _registrar_evento_movimento_tx(
+            cur,
+            movimento_id,
+            tipo_evento,
+            user,
+            detalhe_origem,
+            ferramenta_evento_id=ferramenta_evento_id,
+        )
+
+        if movimento_destino_id is not None and movimento_destino_id != movimento_id:
+            if tipo in ("TRANSFERIR", "ALTERAR_RESPONSAVEL_DESTINO"):
+                tipo_evento_destino = "FERRAMENTA_RECEBIDA_TRANSFERENCIA"
+                detalhe_destino = (
+                    f"{quantidade} unidade(s) de {ferramenta['nome']} recebida(s) por transferencia "
+                    f"do movimento #{movimento_id}, anteriormente sob responsabilidade de "
+                    f"{responsavel_anterior_nome}."
+                )
+            else:
+                tipo_evento_destino = "DESTINO_FERRAMENTA_ALTERADO"
+                detalhe_destino = (
+                    f"{quantidade} unidade(s) de {ferramenta['nome']} recebida(s) do movimento "
+                    f"#{movimento_id} no destino {destino_resultante}."
+                )
+            _registrar_evento_movimento_tx(
+                cur,
+                movimento_destino_id,
+                tipo_evento_destino,
+                user,
+                detalhe_destino,
+                ferramenta_evento_id=ferramenta_evento_id,
+            )
+
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(GREATEST(
+                qtd_coletada + COALESCE(qtd_transferida_entrada, 0)
+                - qtd_entregue - COALESCE(qtd_transferida_saida, 0),
+                0
+            )), 0) AS saldo_total
+            FROM movimentos_itens
+            WHERE movimento_id=%s
+            """,
+            (movimento_id,),
+        )
+        saldo_total_origem = int((cur.fetchone() or {}).get("saldo_total") or 0)
+
+        resposta = _resposta_evento_ferramenta(evento_ferramenta, idempotente=False)
+        resposta.update(
+            {
+                "saldo_origem": _saldo_vinculado_item(item_origem_atualizado),
+                "saldo_destino": _saldo_vinculado_item(item_destino) if item_destino else None,
+                "origem_pode_finalizar": saldo_total_origem == 0,
+            }
+        )
+        conn.commit()
+        return resposta
 
 
 @app.post("/movimentos/{movimento_id}/itens/{ferramenta_id}/coletado")
@@ -2232,16 +2995,31 @@ def definir_item_coletado(
             raise HTTPException(status_code=400, detail="Esse movimento não está mais aberto.")
 
         cur.execute("""
-            SELECT qtd_coletada
+            SELECT qtd_coletada, qtd_transferida_entrada, qtd_entregue, qtd_transferida_saida
             FROM movimentos_itens
             WHERE movimento_id=%s AND ferramenta_id=%s
             LIMIT 1
         """, (movimento_id, ferramenta_id))
         item_atual = cur.fetchone()
-        qtd_atual_nesse_movimento = int((item_atual or {}).get("qtd_coletada") or 0)
+        item_atual = item_atual or {}
 
     disponivel_global = calcular_qtd_disponivel(ferramenta_id, ignorar_movimento_id=movimento_id)
-    limite_real = disponivel_global + qtd_atual_nesse_movimento
+    entradas_transferidas = int(item_atual.get("qtd_transferida_entrada") or 0)
+    baixas_registradas = (
+        int(item_atual.get("qtd_entregue") or 0)
+        + int(item_atual.get("qtd_transferida_saida") or 0)
+    )
+    minimo_real = max(0, baixas_registradas - entradas_transferidas)
+    limite_real = max(minimo_real, disponivel_global + baixas_registradas - entradas_transferidas)
+
+    if qtd < minimo_real:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "A quantidade originalmente entregue nao pode ficar abaixo das devolucoes "
+                f"e transferencias ja registradas ({minimo_real})."
+            ),
+        )
 
     if qtd > limite_real:
         ferr = obter_ferramenta_por_id(ferramenta_id)
@@ -2274,7 +3052,7 @@ def definir_item_coletado(
 
         cur.execute(
             """
-            SELECT qtd_coletada
+            SELECT qtd_coletada, qtd_transferida_entrada, qtd_entregue, qtd_transferida_saida
             FROM movimentos_itens
             WHERE movimento_id=%s AND ferramenta_id=%s
             LIMIT 1
@@ -2283,7 +3061,7 @@ def definir_item_coletado(
             (movimento_id, ferramenta_id),
         )
         item_atual = cur.fetchone()
-        qtd_atual_nesse_movimento = int((item_atual or {}).get("qtd_coletada") or 0)
+        item_atual = item_atual or {}
 
         ferr = ferramentas_tx[int(ferramenta_id)]
         disponivel_global = _calcular_qtd_disponivel_total_tx(
@@ -2291,7 +3069,22 @@ def definir_item_coletado(
             ferr,
             ignorar_movimento_id=movimento_id,
         )
-        limite_real = disponivel_global + qtd_atual_nesse_movimento
+        entradas_transferidas = int(item_atual.get("qtd_transferida_entrada") or 0)
+        baixas_registradas = (
+            int(item_atual.get("qtd_entregue") or 0)
+            + int(item_atual.get("qtd_transferida_saida") or 0)
+        )
+        minimo_real = max(0, baixas_registradas - entradas_transferidas)
+        limite_real = max(minimo_real, disponivel_global + baixas_registradas - entradas_transferidas)
+
+        if qtd < minimo_real:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "A quantidade originalmente entregue nao pode ficar abaixo das devolucoes "
+                    f"e transferencias ja registradas ({minimo_real})."
+                ),
+            )
 
         if qtd > limite_real:
             nome_ferr = ferr["nome"] if ferr else f"ID {ferramenta_id}"
@@ -2309,6 +3102,19 @@ def definir_item_coletado(
             """,
             (movimento_id, ferramenta_id, qtd),
         )
+        quantidade_anterior = int(item_atual.get("qtd_coletada") or 0)
+        if not item_atual or quantidade_anterior != qtd:
+            tipo_evento = "ITEM_ADICIONADO" if not item_atual else "QUANTIDADE_ITEM_ALTERADA"
+            _registrar_evento_movimento_tx(
+                cur,
+                movimento_id,
+                tipo_evento,
+                user,
+                (
+                    f"Ferramenta {ferr['nome']} (#{ferramenta_id}): quantidade alterada "
+                    f"de {quantidade_anterior} para {qtd}."
+                ),
+            )
         conn.commit()
 
     return {"ok": True, "disponivel_restante": max(0, limite_real - qtd)}
@@ -2324,10 +3130,60 @@ def remover_item_movimento(
     user = require_user(x_user_id, x_role)
     require_admin_or_supervisor(user)
     with get_conn() as conn:
-        cur = conn.cursor()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT mi.qtd_coletada, mi.qtd_entregue, mi.qtd_transferida_entrada,
+                   mi.qtd_transferida_saida, f.nome AS ferramenta_nome
+            FROM movimentos_itens mi
+            JOIN ferramentas f ON f.id=mi.ferramenta_id
+            WHERE mi.movimento_id=%s AND mi.ferramenta_id=%s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (movimento_id, ferramenta_id),
+        )
+        item = cur.fetchone()
+        if not item:
+            return {"ok": True}
+
+        cur.execute(
+            """
+            SELECT 1
+            FROM movimentos_ferramentas_eventos
+            WHERE ferramenta_id=%s
+              AND (movimento_origem_id=%s OR movimento_destino_id=%s)
+            LIMIT 1
+            """,
+            (ferramenta_id, movimento_id, movimento_id),
+        )
+        tem_evento_estruturado = bool(cur.fetchone())
+        tem_baixa_auditada = any(
+            int(item.get(campo) or 0) > 0
+            for campo in ("qtd_entregue", "qtd_transferida_entrada", "qtd_transferida_saida")
+        )
+        if tem_baixa_auditada or tem_evento_estruturado:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Este item possui devolucao, transferencia ou historico estruturado e nao pode ser apagado. "
+                    "Ajuste apenas o saldo ainda vinculado."
+                ),
+            )
+
         cur.execute(
             "DELETE FROM movimentos_itens WHERE movimento_id=%s AND ferramenta_id=%s",
             (movimento_id, ferramenta_id),
+        )
+        _registrar_evento_movimento_tx(
+            cur,
+            movimento_id,
+            "ITEM_REMOVIDO",
+            user,
+            (
+                f"Ferramenta {item.get('ferramenta_nome') or ferramenta_id} (#{ferramenta_id}) "
+                f"removida; quantidade anterior {int(item.get('qtd_coletada') or 0)}."
+            ),
         )
         conn.commit()
     return {"ok": True}
@@ -2349,15 +3205,23 @@ def listar_itens_coletados(
                 mi.movimento_id,
                 mi.ferramenta_id,
                 mi.qtd_coletada,
+                mi.qtd_transferida_entrada,
                 mi.qtd_entregue,
+                mi.qtd_transferida_saida,
+                (
+                    mi.qtd_coletada + COALESCE(mi.qtd_transferida_entrada, 0)
+                    - mi.qtd_entregue - COALESCE(mi.qtd_transferida_saida, 0)
+                ) AS qtd_vinculada,
                 mi.status_item,
                 mi.obs_item,
+                mi.destino_atual,
                 mi.regularizado_em,
                 f.nome AS ferramenta_nome,
                 f.categoria AS ferramenta_categoria
             FROM movimentos_itens mi
             JOIN ferramentas f ON f.id = mi.ferramenta_id
-            WHERE mi.movimento_id=%s AND mi.qtd_coletada > 0
+            WHERE mi.movimento_id=%s
+              AND (mi.qtd_coletada + COALESCE(mi.qtd_transferida_entrada, 0)) > 0
             ORDER BY f.nome
             """,
             (movimento_id,),
@@ -2392,9 +3256,11 @@ def salvar_entregas_do_movimento(
                 q = 0
 
             cur.execute("""
-                SELECT qtd_coletada
-                FROM movimentos_itens
-                WHERE movimento_id=%s AND ferramenta_id=%s
+                SELECT mi.qtd_coletada, mi.qtd_transferida_entrada, mi.qtd_entregue,
+                       mi.qtd_transferida_saida, f.nome AS ferramenta_nome
+                FROM movimentos_itens mi
+                JOIN ferramentas f ON f.id=mi.ferramenta_id
+                WHERE mi.movimento_id=%s AND mi.ferramenta_id=%s
                 LIMIT 1
                 FOR UPDATE
             """, (movimento_id, int(fid)))
@@ -2403,11 +3269,40 @@ def salvar_entregas_do_movimento(
             if not row:
                 raise HTTPException(status_code=404, detail=f"Item da ferramenta {fid} não encontrado no movimento.")
 
-            qtd_coletada = int(row["qtd_coletada"] or 0)
-            if q > qtd_coletada:
+            total_recebido = (
+                int(row.get("qtd_coletada") or 0)
+                + int(row.get("qtd_transferida_entrada") or 0)
+            )
+            qtd_transferida_saida = int(row.get("qtd_transferida_saida") or 0)
+            maximo_devolvivel = total_recebido - qtd_transferida_saida
+            if q > maximo_devolvivel:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"A coleta/devolução da ferramenta {fid} não pode exceder o que foi entregue/retirado ({qtd_coletada})."
+                    detail=(
+                        f"A coleta/devolucao da ferramenta {fid} nao pode exceder o saldo "
+                        f"nao transferido ({maximo_devolvivel})."
+                    ),
+                )
+
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(quantidade), 0) AS devolucao_auditada
+                FROM movimentos_ferramentas_eventos
+                WHERE movimento_origem_id=%s
+                  AND ferramenta_id=%s
+                  AND tipo_movimentacao='DEVOLVER_ESTOQUE'
+                  AND tipo_evento='FERRAMENTA_DEVOLVIDA_PARCIAL'
+                """,
+                (movimento_id, int(fid)),
+            )
+            piso_auditado = int((cur.fetchone() or {}).get("devolucao_auditada") or 0)
+            if q < piso_auditado:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "A quantidade devolvida nao pode ficar abaixo das devolucoes individuais "
+                        f"ja auditadas ({piso_auditado})."
+                    ),
                 )
 
             cur.execute("""
@@ -2417,6 +3312,18 @@ def salvar_entregas_do_movimento(
                 """,
                 (q, movimento_id, int(fid)),
             )
+            quantidade_anterior = int(row.get("qtd_entregue") or 0)
+            if quantidade_anterior != q:
+                _registrar_evento_movimento_tx(
+                    cur,
+                    movimento_id,
+                    "QUANTIDADE_ITEM_ALTERADA",
+                    user,
+                    (
+                        f"Devolucao de {row.get('ferramenta_nome') or fid} (#{fid}) alterada "
+                        f"de {quantidade_anterior} para {q}."
+                    ),
+                )
 
         _registrar_evento_movimento_tx(
             cur,
@@ -2461,7 +3368,9 @@ def finalizar_movimento(
 
         cur.execute(
             """
-            SELECT mi.ferramenta_id, mi.qtd_coletada, mi.qtd_entregue, f.nome AS ferramenta_nome
+            SELECT mi.ferramenta_id, mi.qtd_coletada, mi.qtd_transferida_entrada,
+                   mi.qtd_entregue, mi.qtd_transferida_saida, mi.destino_atual,
+                   f.nome AS ferramenta_nome
             FROM movimentos_itens mi
             JOIN ferramentas f ON f.id = mi.ferramenta_id
             WHERE mi.movimento_id=%s
@@ -2472,9 +3381,7 @@ def finalizar_movimento(
 
     faltando = []
     for it in itens:
-        qc = int(it["qtd_coletada"] or 0)
-        qe = int(it["qtd_entregue"] or 0)
-        if qe < qc:
+        if _saldo_vinculado_item(it) > 0:
             faltando.append(it)
 
     if faltando and not justificativa_falta:
@@ -2506,7 +3413,9 @@ def finalizar_movimento(
 
         cur2.execute(
             """
-            SELECT mi.ferramenta_id, mi.qtd_coletada, mi.qtd_entregue, f.nome AS ferramenta_nome
+            SELECT mi.ferramenta_id, mi.qtd_coletada, mi.qtd_transferida_entrada,
+                   mi.qtd_entregue, mi.qtd_transferida_saida, mi.destino_atual,
+                   f.nome AS ferramenta_nome
             FROM movimentos_itens mi
             JOIN ferramentas f ON f.id = mi.ferramenta_id
             WHERE mi.movimento_id=%s
@@ -2517,9 +3426,7 @@ def finalizar_movimento(
 
         faltando = []
         for it in itens:
-            qc = int(it["qtd_coletada"] or 0)
-            qe = int(it["qtd_entregue"] or 0)
-            if qe < qc:
+            if _saldo_vinculado_item(it) > 0:
                 faltando.append(it)
 
         if faltando and not justificativa_falta:
@@ -2556,7 +3463,7 @@ def finalizar_movimento(
 
     if faltando:
         nomes = ", ".join(
-            [f"{it['ferramenta_nome']} ({int(it['qtd_coletada']) - int(it['qtd_entregue'])})" for it in faltando]
+            [f"{it['ferramenta_nome']} ({_saldo_vinculado_item(it)})" for it in faltando]
         )
         criar_alerta_admin(
             tipo="FALTA_DEVOLUCAO",
@@ -2589,9 +3496,16 @@ def listar_itens_movimento_detalhado(
                 mi.movimento_id,
                 mi.ferramenta_id,
                 mi.qtd_coletada,
+                mi.qtd_transferida_entrada,
                 mi.qtd_entregue,
+                mi.qtd_transferida_saida,
+                (
+                    mi.qtd_coletada + COALESCE(mi.qtd_transferida_entrada, 0)
+                    - mi.qtd_entregue - COALESCE(mi.qtd_transferida_saida, 0)
+                ) AS qtd_vinculada,
                 mi.status_item,
                 mi.obs_item,
+                mi.destino_atual,
                 mi.regularizado_em,
                 mi.regularizado_obs,
                 f.nome AS ferramenta_nome,
@@ -2607,13 +3521,12 @@ def listar_itens_movimento_detalhado(
 
     # status_calc (igual seu app.py usa)
     for it in itens:
-        qc = int(it.get("qtd_coletada") or 0)
-        qe = int(it.get("qtd_entregue") or 0)
+        saldo = _saldo_vinculado_item(it)
         reg = it.get("regularizado_em")
 
-        if qe < qc:
+        if saldo > 0:
             it["status_calc"] = "FALTANDO"
-        elif qe > qc:
+        elif saldo < 0:
             it["status_calc"] = "SOBRA"
         else:
             it["status_calc"] = "REGULARIZADO" if reg else "OK"
@@ -2639,10 +3552,11 @@ def regularizar_item(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             """
-            SELECT qtd_coletada
+            SELECT qtd_coletada, qtd_transferida_entrada, qtd_entregue, qtd_transferida_saida
             FROM movimentos_itens
             WHERE movimento_id=%s AND ferramenta_id=%s
             LIMIT 1
+            FOR UPDATE
             """,
             (movimento_id, ferramenta_id),
         )
@@ -2650,16 +3564,38 @@ def regularizar_item(
         if not row:
             raise HTTPException(status_code=404, detail="Item não encontrado para regularizar.")
 
-        qc = int(row["qtd_coletada"] or 0)
+        maximo_devolvivel = (
+            int(row.get("qtd_coletada") or 0)
+            + int(row.get("qtd_transferida_entrada") or 0)
+            - int(row.get("qtd_transferida_saida") or 0)
+        )
 
         if qtd_entregue is None:
-            qtd_entregue = qc
+            qtd_entregue = maximo_devolvivel
 
         qtd_entregue = int(qtd_entregue)
         if qtd_entregue < 0:
             qtd_entregue = 0
-        if qtd_entregue > qc:
-            qtd_entregue = qc
+        if qtd_entregue > maximo_devolvivel:
+            qtd_entregue = maximo_devolvivel
+
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(quantidade), 0) AS devolucao_auditada
+            FROM movimentos_ferramentas_eventos
+            WHERE movimento_origem_id=%s
+              AND ferramenta_id=%s
+              AND tipo_movimentacao='DEVOLVER_ESTOQUE'
+              AND tipo_evento='FERRAMENTA_DEVOLVIDA_PARCIAL'
+            """,
+            (movimento_id, ferramenta_id),
+        )
+        piso_auditado = int((cur.fetchone() or {}).get("devolucao_auditada") or 0)
+        if qtd_entregue < piso_auditado:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A regularizacao nao pode desfazer devolucoes auditadas ({piso_auditado}).",
+            )
 
         cur2 = conn.cursor()
         cur2.execute(
@@ -2698,7 +3634,8 @@ def recalcular_status_movimento(
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             """
-            SELECT qtd_coletada, qtd_entregue, regularizado_em
+            SELECT qtd_coletada, qtd_transferida_entrada, qtd_entregue,
+                   qtd_transferida_saida, regularizado_em
             FROM movimentos_itens
             WHERE movimento_id=%s
             """,
@@ -2707,12 +3644,18 @@ def recalcular_status_movimento(
         itens = cur.fetchall() or []
 
     # só itens que saíram
-    itens = [it for it in itens if int(it.get("qtd_coletada") or 0) > 0]
+    itens = [
+        it for it in itens
+        if (
+            int(it.get("qtd_coletada") or 0)
+            + int(it.get("qtd_transferida_entrada") or 0)
+        ) > 0
+    ]
 
     if not itens:
         novo_status = "OK"
     else:
-        tem_faltando = any(int(it["qtd_entregue"] or 0) < int(it["qtd_coletada"] or 0) for it in itens)
+        tem_faltando = any(_saldo_vinculado_item(it) > 0 for it in itens)
         tem_regularizado = any(it.get("regularizado_em") is not None for it in itens)
 
         if tem_faltando:
@@ -2721,8 +3664,24 @@ def recalcular_status_movimento(
             novo_status = "REGULARIZADO" if tem_regularizado else "OK"
 
     with get_conn() as conn:
-        cur2 = conn.cursor()
+        cur2 = conn.cursor(cursor_factory=RealDictCursor)
+        cur2.execute(
+            "SELECT id, status FROM movimentos WHERE id=%s LIMIT 1 FOR UPDATE",
+            (movimento_id,),
+        )
+        movimento = cur2.fetchone()
+        if not movimento:
+            raise HTTPException(status_code=404, detail="Movimento nao encontrado.")
+        status_anterior = (movimento.get("status") or "").upper()
         cur2.execute("UPDATE movimentos SET status=%s WHERE id=%s", (novo_status, movimento_id))
+        if status_anterior != novo_status:
+            _registrar_evento_movimento_tx(
+                cur2,
+                movimento_id,
+                "STATUS_RECALCULADO",
+                user,
+                f"Status recalculado de {status_anterior or '-'} para {novo_status}.",
+            )
         conn.commit()
 
     return {"status": novo_status}

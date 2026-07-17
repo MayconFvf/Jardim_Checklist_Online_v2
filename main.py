@@ -19,6 +19,8 @@ from repo import (
     reabrir_entrega,
     registrar_evento_movimento,
     listar_eventos_movimento,
+    listar_responsaveis_ativos,
+    movimentar_ferramenta,
     # Auth / Users
     autenticar,
     criar_usuario,
@@ -48,6 +50,7 @@ from repo import (
 # DATETIME HELPERS (UI)
 # =========================
 from datetime import datetime, timezone, timedelta
+from uuid import uuid4
 import offline_queue as oq
 import repo  # pra registrar callback
 import json
@@ -59,6 +62,336 @@ from openpyxl import Workbook
 
 
 TZ_BR = timezone(timedelta(hours=-3))  # Brasil (ex.: São Paulo)
+LOGIN_INCOMPATIBLE_RESPONSE_MESSAGE = (
+    "O servidor retornou uma resposta de login incompatível. Verifique a versão da API."
+)
+VALID_LOGIN_ROLES = {"ADMIN", "SUPERVISOR", "JARDINEIRO"}
+OFFLINE_QUEUE_SCHEMA_VERSION = 1
+OFFLINE_QUEUE_AUTH_REQUIRED_MESSAGE = (
+    "Não foi possível salvar a pendência offline: usuário autenticado inválido."
+)
+LEGACY_PENDING_ERROR_MESSAGE = "Pendência antiga sem identificação do usuário responsável."
+LEGACY_PENDING_NOTICE = (
+    "Esta pendência foi criada por uma versão antiga do aplicativo e não possui "
+    "identificação do usuário responsável."
+)
+LEGACY_ASSIGNMENT_SOURCE_EVIDENCE = "EVIDENCE_CANDIDATE"
+LEGACY_ASSIGNMENT_SOURCE_ADMIN_RESPONSIBILITY = "ADMIN_ASSUMED_RESPONSIBILITY"
+LEGACY_ADMIN_RESPONSIBILITY_NOTICE = (
+    "Você está assumindo a responsabilidade administrativa por uma pendência cuja "
+    "autoria original não foi registrada."
+)
+LEGACY_ROLE_LABELS_PT = {
+    "ADMIN": "Administrador",
+    "SUPERVISOR": "Supervisor",
+    "JARDINEIRO": "Jardineiro",
+}
+LEGACY_EVENTO_ORIGEM_AUTORIA = {
+    "ENTREGA_FINALIZADA": "entregou o movimento",
+    "COLETA_FINALIZADA": "coletou o movimento",
+    "COLETA_INICIADA": "iniciou a coleta",
+    "ENTREGA_INICIADA": "iniciou a entrega",
+    "SOLICITACAO_APROVADA": "aprovou a solicitação",
+}
+
+
+class LoginResponseIncompatibleError(Exception):
+    pass
+
+
+class LegacyPendingMigrationError(Exception):
+    pass
+
+
+def validar_resposta_login(response) -> dict:
+    if not isinstance(response, dict):
+        raise LoginResponseIncompatibleError(LOGIN_INCOMPATIBLE_RESPONSE_MESSAGE)
+
+    required_fields = ("id", "username", "role")
+    if any(field not in response for field in required_fields):
+        raise LoginResponseIncompatibleError(LOGIN_INCOMPATIBLE_RESPONSE_MESSAGE)
+
+    user_id = response.get("id")
+    if isinstance(user_id, bool):
+        raise LoginResponseIncompatibleError(LOGIN_INCOMPATIBLE_RESPONSE_MESSAGE)
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        raise LoginResponseIncompatibleError(LOGIN_INCOMPATIBLE_RESPONSE_MESSAGE) from None
+
+    username = str(response.get("username") or "").strip()
+    role = str(response.get("role") or "").strip().upper()
+    if user_id <= 0 or not username or role not in VALID_LOGIN_ROLES:
+        raise LoginResponseIncompatibleError(LOGIN_INCOMPATIBLE_RESPONSE_MESSAGE)
+
+    return {**response, "id": user_id, "username": username, "role": role}
+
+
+def preparar_pendencia_offline(
+    item: dict,
+    usuario_atual: dict | None,
+    *,
+    queued_at: str | None = None,
+) -> dict | None:
+    """Cria uma cópia segura de uma nova pendência vinculada à sessão atual."""
+    if not isinstance(item, dict):
+        return None
+
+    raw_user_id = (usuario_atual or {}).get("id")
+    if isinstance(raw_user_id, bool):
+        return None
+    try:
+        user_id = int(raw_user_id)
+    except (TypeError, ValueError):
+        return None
+    if user_id <= 0:
+        return None
+
+    current = dict(item)
+    for campo_sensivel in ("token", "authorization", "headers", "senha", "password"):
+        current.pop(campo_sensivel, None)
+
+    current["queued_by_user_id"] = user_id
+    current["queued_at"] = queued_at or datetime.now(TZ_BR).isoformat(timespec="seconds")
+    current["queue_schema_version"] = OFFLINE_QUEUE_SCHEMA_VERSION
+    return current
+
+
+def _id_positivo(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        return None
+    return normalized if normalized > 0 else None
+
+
+def pendencia_legada_sem_autoria(item: dict | None) -> bool:
+    return isinstance(item, dict) and not _id_positivo(item.get("queued_by_user_id"))
+
+
+def usuario_admin_valido(usuario_atual: dict | None) -> bool:
+    return (
+        isinstance(usuario_atual, dict)
+        and _id_positivo(usuario_atual.get("id")) is not None
+        and str(usuario_atual.get("role") or "").strip().upper() == "ADMIN"
+    )
+
+
+def pendencia_legada_requer_revisao(item: dict | None, usuario_atual: dict | None) -> bool:
+    return usuario_admin_valido(usuario_atual) and pendencia_legada_sem_autoria(item)
+
+
+def montar_usuarios_por_id(usuarios: list[dict] | None) -> dict[int, dict]:
+    """Indexa usuários (id -> username/role) para consulta rápida de evidências."""
+    mapa: dict[int, dict] = {}
+    for usuario in usuarios or []:
+        if not isinstance(usuario, dict):
+            continue
+        user_id = _id_positivo(usuario.get("id"))
+        username = str(usuario.get("username") or usuario.get("nome") or "").strip()
+        role = str(usuario.get("role") or "").strip().upper()
+        if not user_id or not username:
+            continue
+        mapa[user_id] = {"id": user_id, "username": username, "role": role}
+    return mapa
+
+
+def coletar_candidatos_autoria_legada(
+    movimento: dict | None,
+    eventos: list[dict] | None,
+    usuarios_por_id: dict[int, dict] | None,
+) -> list[dict]:
+    """Retorna somente usuários com evidência direta de vínculo com o movimento.
+
+    Usuários sem qualquer registro (responsável atual, abertura do movimento ou
+    eventos do movimento) nunca aparecem como candidatos.
+    """
+    usuarios_por_id = usuarios_por_id or {}
+    candidatos: dict[int, dict] = {}
+
+    def registrar(user_id, origem: str):
+        uid = _id_positivo(user_id)
+        if not uid or uid in candidatos:
+            return
+        info = usuarios_por_id.get(uid)
+        if not info:
+            return
+        candidatos[uid] = {
+            "id": uid,
+            "username": info["username"],
+            "role": info["role"],
+            "origem": origem,
+        }
+
+    movimento = movimento or {}
+    registrar(movimento.get("jardineiro_id"), "responsável atual")
+    registrar(movimento.get("supervisor_id"), "abriu o movimento")
+
+    for evento in eventos or []:
+        if not isinstance(evento, dict):
+            continue
+        tipo = str(evento.get("tipo_evento") or "").strip().upper()
+        origem = LEGACY_EVENTO_ORIGEM_AUTORIA.get(tipo, "registrou evento no movimento")
+        registrar(evento.get("usuario_id"), origem)
+
+    return sorted(candidatos.values(), key=lambda item: (item["username"] or "").lower())
+
+
+def formatar_label_candidato_autoria(candidato: dict) -> str:
+    role_label = LEGACY_ROLE_LABELS_PT.get(
+        str(candidato.get("role") or "").upper(), str(candidato.get("role") or "")
+    )
+    return f"{candidato['username']} — {role_label} — {candidato['origem']}"
+
+
+def texto_seguro_pendencia_legada(value) -> str:
+    texto = " ".join(str(value or "").split())
+    if not texto:
+        return "Sem erro registrado."
+    if "pendência antiga incompatível" in texto.lower():
+        return LEGACY_PENDING_ERROR_MESSAGE
+    if any(marcador in texto.lower() for marcador in ("authorization", "bearer ", "token", "senha", "password", "headers")):
+        return "Detalhes sensíveis omitidos."
+    return texto
+
+
+def resumo_pendencia_legada(item: dict | None) -> dict:
+    current = item if isinstance(item, dict) else {}
+    itens = current.get("itens") if isinstance(current.get("itens"), dict) else {}
+    ferramentas = []
+    for ferramenta_id, quantidade in sorted(itens.items(), key=lambda par: str(par[0])):
+        ferramentas.append({"ferramenta_id": str(ferramenta_id), "quantidade": quantidade})
+    return {
+        "tipo": str(current.get("kind") or "http"),
+        "movimento_id": current.get("movimento_id"),
+        "ferramentas": ferramentas,
+        "last_error": texto_seguro_pendencia_legada(current.get("last_error")),
+    }
+
+
+def associar_autor_evidenciado_pendencia_legada(
+    item: dict,
+    autor_id,
+    admin_atual: dict | None,
+    candidatos: list[dict] | None,
+    *,
+    assigned_at: str | None = None,
+) -> dict:
+    """Associa autoria apenas a um candidato com evidência de vínculo ao movimento.
+
+    Nunca permite escolher livremente qualquer usuário ativo: o `autor_id` deve
+    estar presente em `candidatos`, previamente calculado por
+    `coletar_candidatos_autoria_legada`.
+    """
+    if not usuario_admin_valido(admin_atual):
+        raise LegacyPendingMigrationError("Somente ADMIN pode associar autor a pendência antiga.")
+    if not pendencia_legada_sem_autoria(item):
+        raise LegacyPendingMigrationError("A pendência já possui identificação de usuário.")
+
+    autor_normalizado = _id_positivo(autor_id)
+    candidatos_por_id = {
+        candidato["id"]: candidato
+        for candidato in (candidatos or [])
+        if isinstance(candidato, dict) and _id_positivo(candidato.get("id"))
+    }
+    if not autor_normalizado or autor_normalizado not in candidatos_por_id:
+        raise LegacyPendingMigrationError(
+            "Selecione um candidato com evidência de vínculo ao movimento."
+        )
+
+    candidato = candidatos_por_id[autor_normalizado]
+    current = dict(item)
+    current["queued_by_user_id"] = autor_normalizado
+    current["legacy_author_assigned_by"] = _id_positivo(admin_atual.get("id"))
+    current["legacy_author_assigned_at"] = (
+        assigned_at or datetime.now(TZ_BR).isoformat(timespec="seconds")
+    )
+    current["legacy_assignment_source"] = LEGACY_ASSIGNMENT_SOURCE_EVIDENCE
+    current["legacy_assignment_evidence"] = candidato["origem"]
+    current["queue_schema_version"] = OFFLINE_QUEUE_SCHEMA_VERSION
+    return current
+
+
+def assumir_responsabilidade_administrativa_pendencia_legada(
+    item: dict,
+    admin_atual: dict | None,
+    justificativa: str,
+    *,
+    assigned_at: str | None = None,
+) -> dict:
+    """ADMIN assume a responsabilidade administrativa quando não há candidato confiável.
+
+    Isso nunca é registrado como autoria original: fica marcado explicitamente com
+    `legacy_assignment_source = "ADMIN_ASSUMED_RESPONSIBILITY"` e exige justificativa.
+    """
+    if not usuario_admin_valido(admin_atual):
+        raise LegacyPendingMigrationError(
+            "Somente ADMIN pode assumir responsabilidade administrativa."
+        )
+    if not pendencia_legada_sem_autoria(item):
+        raise LegacyPendingMigrationError("A pendência já possui identificação de usuário.")
+
+    justificativa_normalizada = " ".join(str(justificativa or "").split())
+    if not justificativa_normalizada:
+        raise LegacyPendingMigrationError(
+            "Informe uma justificativa para assumir a responsabilidade administrativa."
+        )
+
+    admin_id = _id_positivo(admin_atual.get("id"))
+    current = dict(item)
+    current["queued_by_user_id"] = admin_id
+    current["legacy_author_assigned_by"] = admin_id
+    current["legacy_author_assigned_at"] = (
+        assigned_at or datetime.now(TZ_BR).isoformat(timespec="seconds")
+    )
+    current["legacy_assignment_reason"] = justificativa_normalizada
+    current["legacy_assignment_source"] = LEGACY_ASSIGNMENT_SOURCE_ADMIN_RESPONSIBILITY
+    current["queue_schema_version"] = OFFLINE_QUEUE_SCHEMA_VERSION
+    return current
+
+
+def descartar_pendencia_legada(
+    fila: list[dict] | None,
+    indice: int,
+    admin_atual: dict | None,
+    *,
+    confirmado: bool = False,
+) -> list[dict]:
+    if not usuario_admin_valido(admin_atual):
+        raise LegacyPendingMigrationError("Somente ADMIN pode descartar pendência antiga.")
+
+    atual = list(fila or [])
+    if not confirmado:
+        return atual
+    if indice < 0 or indice >= len(atual) or not pendencia_legada_sem_autoria(atual[indice]):
+        raise LegacyPendingMigrationError("A pendência antiga não está mais disponível para descarte.")
+    return [item for posicao, item in enumerate(atual) if posicao != indice]
+
+
+def formatar_mensagem_resultado_sync(
+    enviados: int,
+    falhas: int,
+    pendencias: int,
+    itens_pendentes: list[dict] | None = None,
+) -> str:
+    if falhas == 0:
+        return f"Sincronizado ✅ ({enviados} enviado). Pendências: {pendencias}"
+
+    motivo = next(
+        (
+            texto_seguro_pendencia_legada(item.get("last_error"))
+            for item in itens_pendentes or []
+            if isinstance(item, dict) and str(item.get("last_error") or "").strip()
+        ),
+        "Não foi possível identificar o motivo da falha.",
+    )
+    falha_label = "falhou" if falhas == 1 else "falharam"
+    return (
+        f"Parcial: {enviados} enviado, {falhas} {falha_label}. "
+        f"Pendências: {pendencias}.\nMotivo: {motivo}"
+    )
 
 
 def fmt_dt_br(dt_str: str | None) -> str:
@@ -97,6 +430,223 @@ def fmt_dt_br(dt_str: str | None) -> str:
 
     dt_br = dt.astimezone(TZ_BR)
     return dt_br.strftime("%d/%m/%y %H:%M")
+
+
+MOVIMENTACAO_TIPO_OPTIONS = (
+    ("TRANSFERIR", "Transferir para outro jardineiro responsável"),
+    ("DEVOLVER_ESTOQUE", "Devolver parcialmente ao estoque"),
+    ("ALTERAR_DESTINO", "Alterar destino/local"),
+    ("ALTERAR_RESPONSAVEL_DESTINO", "Alterar responsável e informar novo destino"),
+)
+MOVIMENTACAO_RESPONSAVEL_ROLES = {
+    "SUPERVISOR": "Supervisor",
+    "JARDINEIRO": "Jardineiro",
+}
+MOVIMENTACAO_SEM_RESPONSAVEIS_MSG = "Não há jardineiros ou supervisores ativos disponíveis."
+
+
+def limitar_quantidade_selecionada(valor_atual, saldo_disponivel) -> int:
+    try:
+        atual = max(0, int(valor_atual or 0))
+    except (TypeError, ValueError):
+        atual = 0
+    try:
+        saldo = max(0, int(saldo_disponivel or 0))
+    except (TypeError, ValueError):
+        saldo = 0
+    return min(atual, saldo)
+
+
+def botao_movimentacao_item_habilitado(
+    quantidade_selecionada,
+    saldo_disponivel,
+    *,
+    usuario_autorizado: bool = True,
+) -> bool:
+    try:
+        quantidade = int(quantidade_selecionada or 0)
+    except (TypeError, ValueError):
+        quantidade = 0
+    try:
+        saldo = int(saldo_disponivel or 0)
+    except (TypeError, ValueError):
+        saldo = 0
+    return bool(usuario_autorizado and quantidade >= 1 and saldo >= 1)
+
+
+def erro_limite_quantidade_movimentacao(
+    quantidade,
+    quantidade_selecionada,
+    saldo_disponivel,
+) -> str | None:
+    try:
+        qtd = int(quantidade)
+    except (TypeError, ValueError):
+        return "Quantidade a movimentar deve ser um número inteiro."
+    try:
+        selecionada = max(0, int(quantidade_selecionada or 0))
+    except (TypeError, ValueError):
+        selecionada = 0
+    try:
+        saldo = max(0, int(saldo_disponivel or 0))
+    except (TypeError, ValueError):
+        saldo = 0
+    if qtd < 1:
+        return "Quantidade a movimentar deve ser maior que zero."
+    if qtd > selecionada:
+        return f"A quantidade não pode superar a quantidade selecionada de {selecionada}."
+    if qtd > saldo:
+        return f"A quantidade não pode superar o saldo atual de {saldo}."
+    return None
+
+
+def ajustar_quantidades_coleta_apos_movimentacao(
+    quantidades_locais: dict | None,
+    ferramenta_id,
+    quantidade_movimentada,
+) -> dict:
+    ajustadas = dict(quantidades_locais or {})
+    try:
+        fid = int(ferramenta_id)
+    except (TypeError, ValueError):
+        return ajustadas
+    try:
+        movimentada = max(0, int(quantidade_movimentada or 0))
+    except (TypeError, ValueError):
+        movimentada = 0
+    try:
+        atual = max(0, int(ajustadas.get(fid) or 0))
+    except (TypeError, ValueError):
+        atual = 0
+    ajustadas[fid] = max(0, atual - movimentada)
+    return ajustadas
+
+
+def montar_resumo_confirmacao_movimentacao(
+    *,
+    ferramenta_nome: str,
+    movimento_id,
+    responsavel_atual_nome: str,
+    destino_atual: str,
+    saldo_disponivel: int,
+    tipo_operacao: str,
+    quantidade_movimentar,
+    novo_responsavel_nome: str = "",
+    novo_destino: str = "",
+) -> str:
+    tipo_upper = (tipo_operacao or "").strip().upper()
+    tipo_label = dict(MOVIMENTACAO_TIPO_OPTIONS).get(tipo_upper, tipo_upper or "-")
+    try:
+        movimento_id_int = int(movimento_id or 0)
+    except (TypeError, ValueError):
+        movimento_id_int = 0
+    linhas = [
+        f"Ferramenta: {ferramenta_nome or '-'}",
+        f"Movimento: #{movimento_id_int}" if movimento_id_int > 0 else "Movimento: -",
+        f"Responsável atual: {responsavel_atual_nome or '-'}",
+        f"Destino atual: {destino_atual or '-'}",
+        f"Quantidade disponível: {max(0, int(saldo_disponivel or 0))}",
+        f"Tipo da operação: {tipo_label or '-'}",
+        f"Quantidade a movimentar: {quantidade_movimentar or '-'}",
+    ]
+    if tipo_movimentacao_exige_responsavel(tipo_upper):
+        linhas.append(f"Novo responsável: {novo_responsavel_nome or '-'}")
+    if tipo_upper in {"TRANSFERIR", "ALTERAR_DESTINO", "ALTERAR_RESPONSAVEL_DESTINO"}:
+        linhas.append(f"Novo destino: {novo_destino or '-'}")
+    return "\n".join(linhas)
+
+
+def tipo_movimentacao_exige_responsavel(tipo: str | None) -> bool:
+    return (tipo or "").strip().upper() in {"TRANSFERIR", "ALTERAR_RESPONSAVEL_DESTINO"}
+
+
+def tipo_movimentacao_exige_destino(tipo: str | None) -> bool:
+    return (tipo or "").strip().upper() in {"ALTERAR_DESTINO", "ALTERAR_RESPONSAVEL_DESTINO"}
+
+
+def normalizar_lista_responsaveis(resultado) -> list[dict]:
+    if isinstance(resultado, dict):
+        for chave in ("responsaveis", "jardineiros", "usuarios", "items", "dados"):
+            if isinstance(resultado.get(chave), list):
+                resultado = resultado[chave]
+                break
+    if not isinstance(resultado, list):
+        return []
+
+    responsaveis_por_id: dict[int, dict] = {}
+    for usuario in resultado:
+        if not isinstance(usuario, dict):
+            continue
+        role = (usuario.get("role") or "").strip().upper()
+        if role not in MOVIMENTACAO_RESPONSAVEL_ROLES:
+            continue
+        ativo = str(usuario.get("ativo", 1)).strip().lower()
+        if ativo in {"0", "false", "não", "nao"}:
+            continue
+        try:
+            uid = int(usuario.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if uid <= 0:
+            continue
+
+        nome = str(usuario.get("nome") or usuario.get("username") or "").strip()
+        if not nome:
+            continue
+
+        atual = dict(usuario)
+        atual["id"] = uid
+        atual["role"] = role
+        atual["nome"] = nome
+        atual["username"] = str(usuario.get("username") or nome).strip()
+        atual["role_label"] = MOVIMENTACAO_RESPONSAVEL_ROLES[role]
+        responsaveis_por_id[uid] = atual
+
+    responsaveis = list(responsaveis_por_id.values())
+    responsaveis.sort(
+        key=lambda item: (
+            0 if item.get("role") == "SUPERVISOR" else 1,
+            (item.get("nome") or "").casefold(),
+            int(item.get("id") or 0),
+        )
+    )
+    return responsaveis
+
+
+def formatar_label_responsavel(usuario: dict) -> str:
+    nome = str(usuario.get("nome") or usuario.get("username") or "").strip()
+    role = (usuario.get("role") or "").strip().upper()
+    role_label = MOVIMENTACAO_RESPONSAVEL_ROLES.get(role, role.title() or "Usuário")
+    return f"{nome} — {role_label}"
+
+
+def validar_novo_responsavel_movimentacao(
+    tipo: str | None,
+    novo_responsavel_valor,
+    responsaveis_por_id: dict[int, dict],
+    responsavel_atual_id,
+) -> tuple[int | None, str | None]:
+    tipo_normalizado = (tipo or "").strip().upper()
+    if not tipo_movimentacao_exige_responsavel(tipo_normalizado):
+        return None, None
+    if not responsaveis_por_id:
+        return None, MOVIMENTACAO_SEM_RESPONSAVEIS_MSG
+
+    try:
+        novo_responsavel_id = int(novo_responsavel_valor or 0)
+    except (TypeError, ValueError):
+        novo_responsavel_id = 0
+    if novo_responsavel_id <= 0 or novo_responsavel_id not in responsaveis_por_id:
+        return None, "Selecione o novo responsável."
+
+    try:
+        responsavel_atual_id = int(responsavel_atual_id or 0)
+    except (TypeError, ValueError):
+        responsavel_atual_id = 0
+    if responsavel_atual_id > 0 and novo_responsavel_id == responsavel_atual_id:
+        return None, "Selecione um responsável diferente do atual."
+
+    return novo_responsavel_id, None
 
 
 def main(page: ft.Page):
@@ -221,6 +771,45 @@ def main(page: ft.Page):
             color=colors["primary_text"],
         )
 
+    def estilo_opcao_dropdown_movimentacao() -> ft.ButtonStyle:
+        dark = is_dark_mode()
+        texto = ft.Colors.WHITE if dark else "#17231B"
+        selecionado = "#2D6A4F" if dark else "#DDEEDB"
+        hover = "#24313B" if dark else "#EAF3E4"
+        pressed = "#31414C" if dark else "#D7E8D1"
+        return ft.ButtonStyle(
+            color={ft.ControlState.DEFAULT: texto},
+            bgcolor={
+                ft.ControlState.SELECTED: selecionado,
+                ft.ControlState.HOVERED: hover,
+                ft.ControlState.PRESSED: pressed,
+            },
+            overlay_color={
+                ft.ControlState.HOVERED: hover,
+                ft.ControlState.PRESSED: pressed,
+            },
+            padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+            text_style={
+                ft.ControlState.DEFAULT: ft.TextStyle(size=14, color=texto),
+            },
+            shape=ft.RoundedRectangleBorder(radius=10),
+        )
+
+    def aplicar_estilo_dropdown_movimentacao(control: ft.Dropdown):
+        dark = is_dark_mode()
+        fundo_menu = "#161D24" if dark else "#FFFFFF"
+        sombra = ft.Colors.with_opacity(0.30, ft.Colors.BLACK)
+        borda = ft.Colors.with_opacity(0.35, ft.Colors.WHITE) if dark else "#D7E0D2"
+        control.menu_height = 280
+        control.menu_style = ft.MenuStyle(
+            bgcolor={ft.ControlState.DEFAULT: fundo_menu},
+            shadow_color={ft.ControlState.DEFAULT: sombra},
+            elevation={ft.ControlState.DEFAULT: 10},
+            padding={ft.ControlState.DEFAULT: ft.Padding.symmetric(horizontal=6, vertical=6)},
+            side={ft.ControlState.DEFAULT: ft.BorderSide(1, borda)},
+            shape={ft.ControlState.DEFAULT: ft.RoundedRectangleBorder(radius=14)},
+        )
+
     page.bgcolor = get_theme_colors()["page_bg"]
 
     # -------------------------
@@ -292,47 +881,69 @@ def main(page: ft.Page):
         ui_cache_loaded["done"] = True
         ui_cache_mem.update(_load_ui_cache_file())
 
+    sync_pending_lock = threading.Lock()
+
     def sync_pending():
-        fila = oq.get_all(page)
-        if not fila:
-            toast("Nenhuma pendência para sincronizar.")
+        if not sync_pending_lock.acquire(blocking=False):
+            toast("A sincronização já está em andamento.")
             return
 
-        ok_count = 0
-        fail_count = 0
-        nova_fila = []
+        try:
+            fila = oq.get_all(page)
+            if not fila:
+                toast("Nenhuma pendência para sincronizar.")
+                return
 
-        for item in fila:
-            try:
-                ok, pendente = repo.sync_offline_item(item)
-                if ok:
-                    ok_count += 1
+            if oq.get_legacy_items(page):
+                if is_admin():
+                    abrir_revisao_pendencia_legada()
                 else:
+                    toast(LEGACY_PENDING_ERROR_MESSAGE, error=True)
+                return
+
+            ok_count = 0
+            fail_count = 0
+            nova_fila = []
+
+            for index, item in enumerate(fila):
+                try:
+                    ok, pendente = repo.sync_offline_item(item)
+                    if ok:
+                        ok_count += 1
+                        continue
                     fail_count += 1
                     nova_fila.append(pendente or item)
-            except Exception:
-                fail_count += 1
-                nova_fila.append(item)
+                except Exception:
+                    fail_count += 1
+                    nova_fila.append(item)
 
-        oq.set_all(page, nova_fila)
+                # Mantém a ordem de operações que podem depender deste item.
+                nova_fila.extend(fila[index + 1:])
+                break
 
-        pend = oq.count(page)
-        if fail_count == 0:
-            toast(f"Sincronizado ✅ ({ok_count} enviado). Pendências: {pend}")
-        else:
+            oq.set_all(page, nova_fila)
+
+            pend = oq.count(page)
             toast(
-                f"Parcial ⚠️ ({ok_count} enviado, {fail_count} falharam). Pendências: {pend}",
-                error=True,
+                formatar_mensagem_resultado_sync(
+                    ok_count,
+                    fail_count,
+                    pend,
+                    nova_fila,
+                ),
+                error=fail_count > 0,
             )
 
-        atualizar_badge_sync()
-        if usuario.get("id"):
-            try:
-                render_dropdown_abertos()
-                render_dropdown_entrega_abertos()
-                render_historico()
-            except Exception:
-                pass
+            atualizar_badge_sync()
+            if usuario.get("id"):
+                try:
+                    render_dropdown_abertos()
+                    render_dropdown_entrega_abertos()
+                    render_historico()
+                except Exception:
+                    pass
+        finally:
+            sync_pending_lock.release()
 
     btn_sync = ft.Button(
         "Sync",
@@ -350,11 +961,331 @@ def main(page: ft.Page):
         visible=False,
     )
 
+    def abrir_revisao_pendencia_legada(e=None):
+        if not is_admin():
+            toast("Somente ADMIN pode revisar pendências antigas.", error=True)
+            return
+
+        fila = oq.get_all(page)
+        indice_legado = next(
+            (indice for indice, item in enumerate(fila) if pendencia_legada_sem_autoria(item)),
+            None,
+        )
+        if indice_legado is None:
+            toast("Não há pendências antigas para revisar.")
+            return
+
+        pendencia_legada = fila[indice_legado]
+        movimento_id = _id_positivo(pendencia_legada.get("movimento_id"))
+
+        try:
+            usuarios_por_id = montar_usuarios_por_id(listar_usuarios(usuario))
+        except Exception:
+            usuarios_por_id = {}
+
+        movimento_evidencia = None
+        eventos_evidencia = []
+        if movimento_id:
+            try:
+                movimento_evidencia = carregar_movimento_aberto(movimento_id)
+            except Exception:
+                movimento_evidencia = None
+            try:
+                eventos_evidencia = listar_eventos_movimento(movimento_id, user=usuario) or []
+            except Exception:
+                eventos_evidencia = []
+
+        candidatos = coletar_candidatos_autoria_legada(
+            movimento_evidencia, eventos_evidencia, usuarios_por_id
+        )
+
+        resumo = resumo_pendencia_legada(pendencia_legada)
+
+        seletor_autor = ft.Dropdown(
+            label="Candidato com evidência de vínculo",
+            hint_text="Selecione o usuário relacionado a este movimento",
+            options=[
+                ft.dropdown.Option(
+                    key=str(candidato["id"]),
+                    text=formatar_label_candidato_autoria(candidato),
+                )
+                for candidato in candidatos
+            ],
+        )
+        themed_input_style(seletor_autor)
+
+        linhas_ferramentas = [
+            ft.Text(
+                f"Ferramenta {item['ferramenta_id']}: {item['quantidade']}",
+                selectable=True,
+            )
+            for item in resumo["ferramentas"]
+        ] or [ft.Text("Nenhuma ferramenta registrada nesta pendência.")]
+
+        def fechar_revisao(e=None):
+            dialog_revisao.open = False
+            page.update()
+
+        def gravar_associacao(*, tentar_sincronizar: bool):
+            autor_id = _id_positivo(seletor_autor.value)
+            if not autor_id:
+                toast("Selecione um candidato com evidência de vínculo ao movimento.", error=True)
+                return
+
+            fila_atual = oq.get_all(page)
+            try:
+                pendencia_atualizada = associar_autor_evidenciado_pendencia_legada(
+                    fila_atual[indice_legado],
+                    autor_id,
+                    usuario,
+                    candidatos,
+                )
+            except (IndexError, LegacyPendingMigrationError) as ex:
+                toast(str(ex), error=True)
+                return
+
+            fila_atual[indice_legado] = pendencia_atualizada
+            oq.set_all(page, fila_atual)
+            atualizar_badge_sync()
+            fechar_revisao()
+
+            if not tentar_sincronizar:
+                toast("Autor associado. A pendência foi mantida na fila.")
+                return
+
+            def cancelar_tentativa(e=None):
+                dialog_confirmar_sync.open = False
+                page.update()
+
+            def confirmar_tentativa(e=None):
+                dialog_confirmar_sync.open = False
+                page.update()
+                sync_pending()
+
+            dialog_confirmar_sync = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Confirmar sincronização"),
+                content=ft.Text(
+                    "Autor associado. Deseja tentar sincronizar esta pendência agora?"
+                ),
+                actions=[
+                    ft.TextButton("Manter na fila", on_click=cancelar_tentativa),
+                    ft.Button("Sincronizar agora", on_click=confirmar_tentativa),
+                ],
+            )
+            page.overlay.append(dialog_confirmar_sync)
+            dialog_confirmar_sync.open = True
+            page.update()
+
+        def abrir_confirmacao_descarte(e=None):
+            def cancelar_descarte(e=None):
+                dialog_confirmar_descarte.open = False
+                page.update()
+
+            def confirmar_descarte(e=None):
+                fila_atual = oq.get_all(page)
+                try:
+                    nova_fila = descartar_pendencia_legada(
+                        fila_atual,
+                        indice_legado,
+                        usuario,
+                        confirmado=True,
+                    )
+                except LegacyPendingMigrationError as ex:
+                    toast(str(ex), error=True)
+                    return
+
+                oq.set_all(page, nova_fila)
+                dialog_confirmar_descarte.open = False
+                fechar_revisao()
+                atualizar_badge_sync()
+                toast("Pendência antiga descartada.")
+
+            dialog_confirmar_descarte = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Confirmar descarte"),
+                content=ft.Text(
+                    "Deseja descartar esta pendência antiga? Esta ação não pode ser desfeita."
+                ),
+                actions=[
+                    ft.TextButton("Cancelar", on_click=cancelar_descarte),
+                    ft.Button(
+                        "Descartar pendência",
+                        icon=ft.Icons.DELETE_FOREVER,
+                        on_click=confirmar_descarte,
+                    ),
+                ],
+            )
+            page.overlay.append(dialog_confirmar_descarte)
+            dialog_confirmar_descarte.open = True
+            page.update()
+
+        def abrir_assumir_responsabilidade(e=None):
+            justificativa_field = ft.TextField(
+                label="Justificativa",
+                hint_text="Explique por que está assumindo esta pendência",
+                multiline=True,
+                min_lines=2,
+                max_lines=4,
+            )
+            themed_input_style(justificativa_field)
+
+            def fechar_assumir(e=None):
+                dialog_assumir.open = False
+                page.update()
+
+            def abrir_confirmacao_final(e=None):
+                justificativa_valor = (justificativa_field.value or "").strip()
+                if not justificativa_valor:
+                    toast(
+                        "Informe uma justificativa para assumir a responsabilidade administrativa.",
+                        error=True,
+                    )
+                    return
+
+                def cancelar_confirmacao_final(e=None):
+                    dialog_confirmar_assumir.open = False
+                    page.update()
+
+                def confirmar_assumir(e=None):
+                    fila_atual = oq.get_all(page)
+                    try:
+                        pendencia_atualizada = assumir_responsabilidade_administrativa_pendencia_legada(
+                            fila_atual[indice_legado],
+                            usuario,
+                            justificativa_valor,
+                        )
+                    except (IndexError, LegacyPendingMigrationError) as ex:
+                        toast(str(ex), error=True)
+                        return
+
+                    fila_atual[indice_legado] = pendencia_atualizada
+                    oq.set_all(page, fila_atual)
+                    atualizar_badge_sync()
+                    dialog_confirmar_assumir.open = False
+                    fechar_assumir()
+                    fechar_revisao()
+                    toast(
+                        "Responsabilidade administrativa registrada. A pendência foi mantida na fila."
+                    )
+
+                dialog_confirmar_assumir = ft.AlertDialog(
+                    modal=True,
+                    title=ft.Text("Confirmar responsabilidade administrativa"),
+                    content=ft.Column(
+                        [
+                            ft.Text(LEGACY_ADMIN_RESPONSIBILITY_NOTICE),
+                            ft.Text(f"Justificativa: {justificativa_valor}", selectable=True),
+                        ],
+                        tight=True,
+                        spacing=8,
+                    ),
+                    actions=[
+                        ft.TextButton("Cancelar", on_click=cancelar_confirmacao_final),
+                        ft.Button("Confirmar assunção", on_click=confirmar_assumir),
+                    ],
+                )
+                page.overlay.append(dialog_confirmar_assumir)
+                dialog_confirmar_assumir.open = True
+                page.update()
+
+            dialog_assumir = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Assumir responsabilidade administrativa"),
+                content=ft.Column(
+                    [
+                        ft.Text(LEGACY_ADMIN_RESPONSIBILITY_NOTICE),
+                        justificativa_field,
+                    ],
+                    tight=True,
+                    spacing=10,
+                ),
+                actions=[
+                    ft.TextButton("Cancelar", on_click=fechar_assumir),
+                    ft.Button("Continuar", on_click=abrir_confirmacao_final),
+                ],
+            )
+            page.overlay.append(dialog_assumir)
+            dialog_assumir.open = True
+            page.update()
+
+        conteudo_dialogo = [
+            ft.Text(LEGACY_PENDING_NOTICE),
+            ft.Text(f"Tipo: {resumo['tipo']}"),
+            ft.Text(f"Movimento: {resumo['movimento_id'] or '-'}"),
+            ft.Text("Ferramentas e quantidades:"),
+            *linhas_ferramentas,
+            ft.Text(f"Último erro: {resumo['last_error']}"),
+        ]
+        acoes_dialogo = [ft.TextButton("Cancelar", on_click=fechar_revisao)]
+
+        if candidatos:
+            conteudo_dialogo.append(seletor_autor)
+            acoes_dialogo.append(
+                ft.TextButton("Descartar pendência", on_click=abrir_confirmacao_descarte)
+            )
+            acoes_dialogo.append(
+                ft.Button(
+                    "Associar e manter na fila",
+                    on_click=lambda e: gravar_associacao(tentar_sincronizar=False),
+                )
+            )
+            acoes_dialogo.append(
+                ft.Button(
+                    "Associar e sincronizar",
+                    on_click=lambda e: gravar_associacao(tentar_sincronizar=True),
+                )
+            )
+        else:
+            conteudo_dialogo.append(
+                ft.Text(
+                    "Nenhum usuário com evidência de vínculo a este movimento foi encontrado. "
+                    "Não é permitido atribuir esta pendência a outra pessoa sem evidência."
+                )
+            )
+            acoes_dialogo.append(
+                ft.TextButton("Descartar pendência", on_click=abrir_confirmacao_descarte)
+            )
+            acoes_dialogo.append(
+                ft.Button(
+                    "ADMIN assumir responsabilidade",
+                    on_click=abrir_assumir_responsabilidade,
+                )
+            )
+
+        dialog_revisao = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Revisar pendência antiga"),
+            content=ft.Column(
+                conteudo_dialogo,
+                tight=True,
+                spacing=10,
+                scroll=ft.ScrollMode.AUTO,
+            ),
+            actions=acoes_dialogo,
+        )
+        page.overlay.append(dialog_revisao)
+        dialog_revisao.open = True
+        page.update()
+
+    btn_revisar_pendencias_legadas = ft.IconButton(
+        icon=ft.Icons.MANAGE_SEARCH,
+        tooltip="Revisar pendências antigas",
+        on_click=abrir_revisao_pendencia_legada,
+    )
+
     def atualizar_badge_sync():
         n = oq.count(page)
+        legacy_count = len(oq.get_legacy_items(page))
         sync_badge.visible = n > 0
         sync_badge.content.value = str(n) if n > 0 else ""
         btn_sync.disabled = n == 0
+        btn_revisar_pendencias_legadas.disabled = not (is_admin() and legacy_count)
+        btn_revisar_pendencias_legadas.tooltip = (
+            f"Revisar {legacy_count} pendência(s) antiga(s)"
+            if legacy_count
+            else "Nenhuma pendência antiga para revisar"
+        )
         page.update()
 
     def avisar_offline_profissional():
@@ -657,16 +1588,44 @@ def main(page: ft.Page):
     def normalizar_mapa_int(valores: dict | None) -> dict[int, int]:
         return {int(k): max(0, int(v or 0)) for k, v in (valores or {}).items()}
 
+    def inteiro_nao_negativo(valor) -> int:
+        try:
+            return max(0, int(valor or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def saldo_atual_item_movimento(item: dict | None) -> int:
+        item = item or {}
+        if item.get("saldo_atual") is not None:
+            return inteiro_nao_negativo(item.get("saldo_atual"))
+        if item.get("qtd_vinculada") is not None:
+            return inteiro_nao_negativo(item.get("qtd_vinculada"))
+
+        qtd_coletada = inteiro_nao_negativo(item.get("qtd_coletada"))
+        qtd_entregue = inteiro_nao_negativo(item.get("qtd_entregue"))
+        qtd_transferida_entrada = inteiro_nao_negativo(item.get("qtd_transferida_entrada"))
+        qtd_transferida_saida = inteiro_nao_negativo(item.get("qtd_transferida_saida"))
+        return max(
+            0,
+            qtd_coletada + qtd_transferida_entrada - qtd_entregue - qtd_transferida_saida,
+        )
+
     def item_kind(item: dict) -> str:
         return item.get("kind") or "http"
 
     def enfileirar_operacao_offline(item: dict, replace_predicate=None):
+        current = preparar_pendencia_offline(item, usuario)
+        if current is None:
+            toast(OFFLINE_QUEUE_AUTH_REQUIRED_MESSAGE, error=True)
+            return False
+
         fila = oq.get_all(page)
         if replace_predicate:
             fila = [existente for existente in fila if not replace_predicate(existente)]
-        fila.append(item)
+        fila.append(current)
         oq.set_all(page, fila)
         atualizar_badge_sync()
+        return True
 
     def remover_operacoes_offline(predicate):
         fila = oq.get_all(page)
@@ -1010,9 +1969,15 @@ def main(page: ft.Page):
             itens = cache_get(f"itens_coletados_{int(movimento_id)}", []) or []
 
         itens_map = {
-            int(it.get("ferramenta_id")): int(it.get("qtd_coletada") or 0)
+            int(it.get("ferramenta_id")): (
+                inteiro_nao_negativo(it.get("qtd_coletada"))
+                + inteiro_nao_negativo(it.get("qtd_transferida_entrada"))
+            )
             for it in itens
-            if int(it.get("qtd_coletada") or 0) > 0
+            if (
+                inteiro_nao_negativo(it.get("qtd_coletada"))
+                + inteiro_nao_negativo(it.get("qtd_transferida_entrada"))
+            ) > 0
         }
         if not itens_map:
             return
@@ -1025,6 +1990,38 @@ def main(page: ft.Page):
             entregas=entregas,
             dt_coleta_local=movimento.get("dt_coleta"),
         )
+
+        entregas_norm = normalizar_mapa_int(entregas)
+        itens_enriquecidos = []
+        for item in itens:
+            atual = dict(item)
+            fid = int(atual.get("ferramenta_id") or 0)
+            if fid <= 0:
+                continue
+            qtd_coletada = inteiro_nao_negativo(atual.get("qtd_coletada"))
+            qtd_transferida_entrada = inteiro_nao_negativo(
+                atual.get("qtd_transferida_entrada")
+            )
+            qtd_transferida_saida = inteiro_nao_negativo(
+                atual.get("qtd_transferida_saida")
+            )
+            if qtd_coletada + qtd_transferida_entrada <= 0:
+                continue
+            qtd_entregue = inteiro_nao_negativo(
+                entregas_norm.get(fid, atual.get("qtd_entregue"))
+            )
+            saldo = max(
+                0,
+                qtd_coletada
+                + qtd_transferida_entrada
+                - qtd_entregue
+                - qtd_transferida_saida,
+            )
+            atual["qtd_entregue"] = qtd_entregue
+            atual["qtd_vinculada"] = saldo
+            atual["saldo_atual"] = saldo
+            itens_enriquecidos.append(atual)
+        cache_set(f"itens_coletados_{int(movimento_id)}", itens_enriquecidos)
 
     def existe_movimento_pendente_offline_para(nome: str) -> bool:
         nome_norm = (nome or "").strip().lower()
@@ -1041,8 +2038,7 @@ def main(page: ft.Page):
         return False
 
     def offline_enqueue(payload: dict):
-        oq.enqueue(page, payload)
-        atualizar_badge_sync()
+        enfileirar_operacao_offline(payload)
 
     repo.set_offline_queue_callback(offline_enqueue)
 
@@ -1385,8 +2381,10 @@ def main(page: ft.Page):
         expand=True,
         image=ft.DecorationImage(
             src="assets/logo_p_garden.png",
-            #fit="cover",
-            fit="contain",
+            #tela ajustada para destacar o card de login, evitando mostrar detalhes da imagem que podem distrair ou não ficarem bem em telas menores
+            fit="cover",
+            #tela cortada propositalmente para dar destaque ao card de login, evitando mostrar detalhes da imagem que podem distrair ou não ficarem bem em telas menores
+            #fit="contain",
             opacity=0.2,
         ),
         bgcolor="#0b1118",
@@ -2311,6 +3309,14 @@ def main(page: ft.Page):
     solicitacoes_pendentes_state = {"assinatura": None, "quantidade": 0}
     solicitacoes_render_lock = threading.Lock()
     navegacao_tabs_lock = threading.RLock()
+    navegacao_loading_lock = threading.Lock()
+    navegacao_loading_state = {
+        "ativo": False,
+        "overlay": None,
+        "texto": None,
+        "nav": None,
+    }
+    LOADING_NAVEGACAO_RENDER_DELAY = 0.05
     auto_refresh_solicitacoes_state = {"ativo": False, "thread": None}
     AUTO_REFRESH_SOLICITACOES_INTERVALO = 5
     auto_refresh_telas_state = {
@@ -2376,6 +3382,62 @@ def main(page: ft.Page):
             return func(*args, **kwargs)
         finally:
             finalizar_operacao_ui()
+
+    def atualizar_loading_navegacao(contexto: str):
+        try:
+            page.update()
+        except Exception as ex:
+            print(f"Erro ao atualizar loading de navegação ({contexto}): {ex}")
+
+    def mostrar_loading_navegacao(mensagem="Carregando...", atualizar=True):
+        with navegacao_loading_lock:
+            if navegacao_loading_state["ativo"]:
+                return False
+            navegacao_loading_state["ativo"] = True
+            overlay = navegacao_loading_state.get("overlay")
+            texto = navegacao_loading_state.get("texto")
+            nav = navegacao_loading_state.get("nav")
+
+        if texto is not None:
+            texto.value = mensagem
+        if overlay is not None:
+            overlay.visible = True
+        if nav is not None and hasattr(nav, "disabled"):
+            nav.disabled = True
+
+        if atualizar:
+            atualizar_loading_navegacao("mostrar")
+        return True
+
+    def esconder_loading_navegacao(atualizar=True):
+        with navegacao_loading_lock:
+            if not navegacao_loading_state["ativo"]:
+                return
+            navegacao_loading_state["ativo"] = False
+            overlay = navegacao_loading_state.get("overlay")
+            texto = navegacao_loading_state.get("texto")
+            nav = navegacao_loading_state.get("nav")
+
+        if texto is not None:
+            texto.value = "Carregando..."
+        if overlay is not None:
+            overlay.visible = False
+        if nav is not None and hasattr(nav, "disabled"):
+            nav.disabled = False
+
+        if atualizar:
+            atualizar_loading_navegacao("esconder")
+
+    def executar_com_loading(mensagem, func):
+        if not mostrar_loading_navegacao(mensagem, atualizar=False):
+            return None
+        try:
+            atualizar_loading_navegacao("mostrar")
+            time.sleep(LOADING_NAVEGACAO_RENDER_DELAY)
+            return func()
+        finally:
+            esconder_loading_navegacao(atualizar=False)
+            atualizar_loading_navegacao("esconder")
 
     def texto_badge_solicitacoes(qtd: int) -> str:
         qtd = max(0, int(qtd or 0))
@@ -3635,7 +4697,12 @@ def main(page: ft.Page):
         qtd_map.clear()
         itens = listar_itens_movimento_cached(movimento_id)
         for it in itens:
-            qtd_map[it["ferramenta_id"]] = int(it["qtd_coletada"] or 0)
+            qtd_map[it["ferramenta_id"]] = max(
+                0,
+                inteiro_nao_negativo(it.get("qtd_coletada"))
+                + inteiro_nao_negativo(it.get("qtd_transferida_entrada"))
+                - inteiro_nao_negativo(it.get("qtd_transferida_saida")),
+            )
 
     def limpar_estado_coleta(status_msg: str = ""):
         coleta_movimento_id["id"] = None
@@ -3709,8 +4776,10 @@ def main(page: ft.Page):
 
         movimento_atual_id = str(coleta_movimento_id["id"])
 
-        # reserva total por ferramenta em OUTROS movimentos abertos
-        reservado_outros = {}
+        # Reservas de servidor são usadas somente como fallback para backends antigos.
+        # O backend atual já devolve quantidade_disponivel considerando movimentos PENDENTE.
+        reservado_outros_servidor = {}
+        reservado_outros_offline = {}
 
         # servidor
         for mv in movimentos_abertos:
@@ -3725,10 +4794,10 @@ def main(page: ft.Page):
 
             for it in itens_mv:
                 fid = int(it.get("ferramenta_id") or 0)
-                qtd = int(it.get("qtd_coletada") or 0)
+                qtd = saldo_atual_item_movimento(it)
                 if fid <= 0 or qtd <= 0:
                     continue
-                reservado_outros[fid] = reservado_outros.get(fid, 0) + qtd
+                reservado_outros_servidor[fid] = reservado_outros_servidor.get(fid, 0) + qtd
 
         # offline
         for mv in offline_abertos:
@@ -3742,15 +4811,26 @@ def main(page: ft.Page):
                 qtd = int(qtd or 0)
                 if fid <= 0 or qtd <= 0:
                     continue
-                reservado_outros[fid] = reservado_outros.get(fid, 0) + qtd
+                reservado_outros_offline[fid] = reservado_outros_offline.get(fid, 0) + qtd
 
         for f in ferramentas:
             fid = int(f["id"])
             qtd_atual = int(qtd_map.get(fid, 0))
             qtd_total = int(f.get("quantidade_total") or 0)
-            reservado = int(reservado_outros.get(fid, 0))
-
-            disponivel_real = max(0, qtd_total - reservado)
+            reservado_offline = int(reservado_outros_offline.get(fid, 0))
+            disponivel_backend = f.get("quantidade_disponivel")
+            if disponivel_backend is not None:
+                disponivel_real = max(
+                    0,
+                    inteiro_nao_negativo(disponivel_backend) - reservado_offline,
+                )
+                reservado = max(0, qtd_total - disponivel_real)
+            else:
+                reservado = (
+                    int(reservado_outros_servidor.get(fid, 0))
+                    + reservado_offline
+                )
+                disponivel_real = max(0, qtd_total - reservado)
             limite_para_esse_movimento = max(0, disponivel_real + qtd_atual)
 
             qtd_txt = ft.Text(str(qtd_atual), width=30, text_align=ft.TextAlign.CENTER)
@@ -3778,7 +4858,7 @@ def main(page: ft.Page):
                 return _minus
 
             info_estoque = ft.Text(
-                f"Categoria: {f.get('categoria') or 'Sem categoria'} • Total: {qtd_total} • Em uso: {reservado} • Disponível: {max(0, qtd_total - reservado)}",
+                f"Categoria: {f.get('categoria') or 'Sem categoria'} • Total: {qtd_total} • Em uso: {reservado} • Disponível: {disponivel_real}",
                 size=11,
                 color=ft.Colors.GREY_600,
             )
@@ -4227,9 +5307,632 @@ def main(page: ft.Page):
     entrega_movimento_id = {"id": None, "modo": None}
     entrega_qtd_map = {}
 
+    MENSAGEM_MOVIMENTACAO_OFFLINE = (
+        "A movimentação de ferramenta exige conexão com o servidor para evitar conflito de estoque."
+    )
+    TIPOS_MOVIMENTACAO_FERRAMENTA = {
+        "TRANSFERIR",
+        "DEVOLVER_ESTOQUE",
+        "ALTERAR_DESTINO",
+        "ALTERAR_RESPONSAVEL_DESTINO",
+    }
+    movimentacao_ferramenta_state = {
+        "movimento_id": None,
+        "ferramenta_id": None,
+        "ferramenta_nome": "",
+        "saldo_atual": 0,
+        "quantidade_selecionada": 0,
+        "responsavel_atual_id": None,
+        "responsavel_atual_nome": "",
+        "destino_atual": "",
+        "idempotency_key": None,
+        "enviando": False,
+        "responsaveis": {},
+        "contexto": "entrega",
+        "movimento_visual": None,
+        "dados_confirmados": None,
+    }
+    movimentacao_ferramenta_lock = threading.Lock()
+
+    movimentacao_ferramenta_nome = ft.Text("", weight="bold", size=16)
+    movimentacao_ferramenta_resumo = ft.Text("", size=12, color=ft.Colors.GREY_700)
+    movimentacao_responsavel_atual = ft.Text("", size=12, color=ft.Colors.GREY_700)
+    movimentacao_quantidade_selecionada = ft.Text("", size=12, color=ft.Colors.GREY_700)
+    movimentacao_resumo_operacao = ft.Text("", size=11, color=ft.Colors.GREY_700)
+    movimentacao_quantidade = ft.TextField(
+        label="Quantidade a movimentar",
+        value="1",
+        keyboard_type=ft.KeyboardType.NUMBER,
+    )
+    movimentacao_tipo = ft.Dropdown(
+        label="Tipo de movimentação",
+        value="TRANSFERIR",
+        options=[
+            ft.dropdown.Option(chave, texto, style=estilo_opcao_dropdown_movimentacao())
+            for chave, texto in MOVIMENTACAO_TIPO_OPTIONS
+        ],
+    )
+    movimentacao_novo_responsavel = ft.Dropdown(
+        label="Novo responsável",
+        visible=True,
+        helper_text=MOVIMENTACAO_SEM_RESPONSAVEIS_MSG,
+        helper_style=ft.TextStyle(size=11),
+    )
+    movimentacao_destino = ft.TextField(
+        label="Destino/local (opcional na transferência)",
+        hint_text="Informe o novo local da ferramenta",
+        visible=True,
+    )
+    movimentacao_observacao = ft.TextField(
+        label="Observação",
+        hint_text="Na devolução ao estoque, informe o motivo.",
+        multiline=True,
+        min_lines=2,
+        max_lines=4,
+    )
+    movimentacao_progress = ft.ProgressRing(width=20, height=20, stroke_width=2, visible=False)
+
+    for controle_movimentacao in (
+        movimentacao_quantidade,
+        movimentacao_tipo,
+        movimentacao_novo_responsavel,
+        movimentacao_destino,
+        movimentacao_observacao,
+    ):
+        themed_input_style(controle_movimentacao)
+
+    aplicar_estilo_dropdown_movimentacao(movimentacao_tipo)
+    aplicar_estilo_dropdown_movimentacao(movimentacao_novo_responsavel)
+
+    def atualizar_resumo_operacao_movimentacao():
+        tipo = (movimentacao_tipo.value or "").strip().upper()
+        novo_responsavel_nome = ""
+        if movimentacao_novo_responsavel.value:
+            try:
+                novo_responsavel_id = int(movimentacao_novo_responsavel.value)
+            except (TypeError, ValueError):
+                novo_responsavel_id = 0
+            info = (movimentacao_ferramenta_state.get("responsaveis") or {}).get(novo_responsavel_id) or {}
+            novo_responsavel_nome = formatar_label_responsavel(info) if info else ""
+
+        movimentacao_resumo_operacao.value = montar_resumo_confirmacao_movimentacao(
+            ferramenta_nome=movimentacao_ferramenta_state.get("ferramenta_nome") or "",
+            movimento_id=movimentacao_ferramenta_state.get("movimento_id"),
+            responsavel_atual_nome=movimentacao_ferramenta_state.get("responsavel_atual_nome") or "",
+            destino_atual=movimentacao_ferramenta_state.get("destino_atual") or "",
+            saldo_disponivel=int(movimentacao_ferramenta_state.get("saldo_atual") or 0),
+            tipo_operacao=tipo,
+            quantidade_movimentar=(movimentacao_quantidade.value or "").strip() or "-",
+            novo_responsavel_nome=novo_responsavel_nome,
+            novo_destino=(movimentacao_destino.value or "").strip(),
+        )
+
+    def atualizar_campos_dialogo_movimentacao(e=None):
+        tipo = (movimentacao_tipo.value or "").strip().upper()
+        movimentacao_novo_responsavel.visible = tipo_movimentacao_exige_responsavel(tipo)
+        movimentacao_novo_responsavel.helper_text = (
+            MOVIMENTACAO_SEM_RESPONSAVEIS_MSG
+            if not movimentacao_ferramenta_state.get("responsaveis")
+            else None
+        )
+        movimentacao_destino.visible = tipo in {
+            "TRANSFERIR",
+            "ALTERAR_DESTINO",
+            "ALTERAR_RESPONSAVEL_DESTINO",
+        }
+        movimentacao_destino.label = (
+            "Novo destino/local"
+            if tipo_movimentacao_exige_destino(tipo)
+            else "Destino/local (opcional na transferência)"
+        )
+        movimentacao_observacao.label = (
+            "Observação / motivo da devolução"
+            if tipo == "DEVOLVER_ESTOQUE"
+            else "Observação"
+        )
+        atualizar_resumo_operacao_movimentacao()
+        if e is not None:
+            page.update()
+
+    movimentacao_tipo.on_change = atualizar_campos_dialogo_movimentacao
+    movimentacao_quantidade.on_change = lambda e: atualizar_resumo_operacao_movimentacao()
+    movimentacao_novo_responsavel.on_change = lambda e: atualizar_resumo_operacao_movimentacao()
+    movimentacao_destino.on_change = lambda e: atualizar_resumo_operacao_movimentacao()
+    movimentacao_observacao.on_change = lambda e: atualizar_resumo_operacao_movimentacao()
+
+    def erro_conexao_movimentacao(ex: Exception) -> bool:
+        if isinstance(ex, repo.TemporaryConnectionError):
+            return True
+        detalhe = str(ex or "").strip().lower()
+        if MENSAGEM_MOVIMENTACAO_OFFLINE.casefold() in detalhe.casefold():
+            return True
+        return any(
+            termo in detalhe
+            for termo in (
+                "sem conexão",
+                "sem conexao",
+                "exige conexão",
+                "exige conexao",
+                "connection",
+                "timeout",
+                "offline",
+                "temporarily unavailable",
+                "max retries",
+            )
+        )
+
+    def extrair_movimento_destino_id(resultado) -> int | None:
+        if not isinstance(resultado, dict):
+            return None
+        for chave in ("movimento_destino_id", "destino_movimento_id"):
+            try:
+                valor = int(resultado.get(chave) or 0)
+            except (TypeError, ValueError):
+                valor = 0
+            if valor > 0:
+                return valor
+        movimento_destino = resultado.get("movimento_destino")
+        if isinstance(movimento_destino, dict):
+            try:
+                valor = int(movimento_destino.get("id") or 0)
+            except (TypeError, ValueError):
+                valor = 0
+            if valor > 0:
+                return valor
+        return None
+
+    def invalidar_cache_apos_movimentacao(movimento_origem_id: int, movimento_destino_id: int | None = None):
+        ids_movimentos = {int(movimento_origem_id)}
+        if movimento_destino_id:
+            ids_movimentos.add(int(movimento_destino_id))
+
+        for mid_cache in ids_movimentos:
+            cache_delete(f"movimento_aberto_{mid_cache}")
+            cache_delete(f"itens_movimento_{mid_cache}")
+            cache_delete(f"itens_coletados_{mid_cache}")
+            cache_delete(f"itens_detalhado_{mid_cache}")
+
+        cache_delete("movimentos_abertos")
+        cache_delete("ferramentas_ativas")
+        cache_delete("ferramentas_todas")
+        cache_delete_prefix("movimentos_finalizados_")
+
+    def atualizar_telas_apos_movimentacao(resultado, contexto: str, movimento_visual: dict | None):
+        movimento_origem_id = int(movimentacao_ferramenta_state["movimento_id"])
+        ferramenta_movimentada_id = int(movimentacao_ferramenta_state["ferramenta_id"])
+        quantidade_movimentada = int(
+            (movimentacao_ferramenta_state.get("dados_confirmados") or {}).get("quantidade") or 0
+        )
+        movimento_destino_id = extrair_movimento_destino_id(resultado)
+        ids_alterados = {movimento_origem_id}
+        if movimento_destino_id:
+            ids_alterados.add(movimento_destino_id)
+            marcar_movimento_finalizado_localmente(movimento_destino_id, False)
+            marcar_movimento_liberado_para_coleta(movimento_destino_id, True)
+
+        movimento_carregado = entrega_movimento_id.get("id")
+        try:
+            movimento_carregado_id = int(movimento_carregado or 0)
+        except (TypeError, ValueError):
+            movimento_carregado_id = 0
+        recarregar_entrega_carregada = (
+            entrega_movimento_id.get("modo") == "server"
+            and movimento_carregado_id in ids_alterados
+        )
+
+        quantidades_locais_apos_movimentacao = dict(entrega_qtd_map)
+        if recarregar_entrega_carregada:
+            quantidades_locais_apos_movimentacao = ajustar_quantidades_coleta_apos_movimentacao(
+                quantidades_locais_apos_movimentacao,
+                ferramenta_movimentada_id,
+                quantidade_movimentada,
+            )
+
+        invalidar_cache_apos_movimentacao(movimento_origem_id, movimento_destino_id)
+        historico_state["carregado"] = False
+
+        render_dropdown_abertos()
+        render_dropdown_entrega_abertos()
+
+        if recarregar_entrega_carregada:
+            chave_movimento = str(movimento_carregado_id)
+            chaves_validas = {str(opcao.key) for opcao in dropdown_entrega_abertos.options}
+            if chave_movimento in chaves_validas:
+                dropdown_entrega_abertos.value = chave_movimento
+                carregar_entrega_value(chave_movimento)
+                entrega_qtd_map.update(quantidades_locais_apos_movimentacao)
+                render_lista_entrega()
+            else:
+                limpar_estado_entrega("Movimentação concluída. Atualize a seleção para continuar.")
+                render_lista_entrega()
+        elif aba_atual.get("key") == "entrega" or contexto == "entrega":
+            render_lista_entrega()
+
+        render_lista_ferramentas_coleta()
+        if aba_atual.get("key") == "historico" or contexto == "detalhe":
+            render_historico(recarregar=True)
+
+        if contexto == "detalhe" and movimento_visual:
+            abrir_detalhe_movimento(dict(movimento_visual))
+
+    def definir_envio_movimentacao(enviando: bool):
+        with movimentacao_ferramenta_lock:
+            if enviando and movimentacao_ferramenta_state.get("enviando"):
+                return False
+            movimentacao_ferramenta_state["enviando"] = bool(enviando)
+        btn_confirmar_movimentacao.disabled = bool(enviando)
+        btn_cancelar_movimentacao.disabled = bool(enviando)
+        movimentacao_progress.visible = bool(enviando)
+        for controle in (
+            movimentacao_quantidade,
+            movimentacao_tipo,
+            movimentacao_novo_responsavel,
+            movimentacao_destino,
+            movimentacao_observacao,
+        ):
+            controle.disabled = bool(enviando)
+        page.update()
+        return True
+
+    def fechar_dialogo_movimentacao(e=None):
+        with movimentacao_ferramenta_lock:
+            if movimentacao_ferramenta_state.get("enviando"):
+                return
+        dlg_movimentar_ferramenta.open = False
+        if movimentacao_ferramenta_state.get("contexto") == "detalhe":
+            dlg_det.open = True
+        page.update()
+
+    def obter_dados_movimentacao_validos() -> dict | None:
+        movimento_id = movimentacao_ferramenta_state.get("movimento_id")
+        ferramenta_id = movimentacao_ferramenta_state.get("ferramenta_id")
+        saldo_atual = inteiro_nao_negativo(movimentacao_ferramenta_state.get("saldo_atual"))
+        quantidade_selecionada = inteiro_nao_negativo(
+            movimentacao_ferramenta_state.get("quantidade_selecionada")
+        )
+        tipo = (movimentacao_tipo.value or "").strip().upper()
+
+        if not movimento_id or not ferramenta_id or saldo_atual <= 0:
+            toast("A ferramenta não possui saldo disponível para movimentação.", error=True)
+            return
+        if tipo not in TIPOS_MOVIMENTACAO_FERRAMENTA:
+            toast("Selecione um tipo de movimentação válido.", error=True)
+            return
+
+        quantidade_texto = (movimentacao_quantidade.value or "").strip()
+        erro_quantidade = erro_limite_quantidade_movimentacao(
+            quantidade_texto,
+            quantidade_selecionada,
+            saldo_atual,
+        )
+        if erro_quantidade:
+            toast(erro_quantidade, error=True)
+            return None
+        quantidade = int(quantidade_texto)
+
+        novo_responsavel_id, erro_responsavel = validar_novo_responsavel_movimentacao(
+            tipo,
+            movimentacao_novo_responsavel.value,
+            movimentacao_ferramenta_state.get("responsaveis") or {},
+            movimentacao_ferramenta_state.get("responsavel_atual_id"),
+        )
+        if erro_responsavel:
+            toast(erro_responsavel, error=True)
+            return
+
+        destino_novo = (
+            (movimentacao_destino.value or "").strip()
+            if tipo in {"TRANSFERIR", "ALTERAR_DESTINO", "ALTERAR_RESPONSAVEL_DESTINO"}
+            else ""
+        )
+        if tipo_movimentacao_exige_destino(tipo) and not destino_novo:
+            toast("Informe o novo destino/local da ferramenta.", error=True)
+            return
+        destino_atual = (movimentacao_ferramenta_state.get("destino_atual") or "").strip()
+        if (
+            tipo_movimentacao_exige_destino(tipo)
+            and destino_atual
+            and destino_novo.casefold() == destino_atual.casefold()
+        ):
+            toast("Informe um destino/local diferente do atual.", error=True)
+            return
+
+        observacao = (movimentacao_observacao.value or "").strip()
+        if tipo == "DEVOLVER_ESTOQUE" and not observacao:
+            toast("Informe o motivo da devolução parcial ao estoque.", error=True)
+            return None
+
+        idempotency_key = movimentacao_ferramenta_state.get("idempotency_key") or str(uuid4())
+        movimentacao_ferramenta_state["idempotency_key"] = idempotency_key
+        return {
+            "movimento_id": int(movimento_id),
+            "ferramenta_id": int(ferramenta_id),
+            "tipo": tipo,
+            "quantidade": quantidade,
+            "novo_responsavel_id": novo_responsavel_id,
+            "destino_novo": destino_novo or None,
+            "observacao": observacao or None,
+            "idempotency_key": idempotency_key,
+        }
+
+    def executar_movimentacao_ferramenta():
+        dados = dict(movimentacao_ferramenta_state.get("dados_confirmados") or {})
+        if not dados:
+            definir_envio_movimentacao(False)
+            return
+        contexto = movimentacao_ferramenta_state.get("contexto") or "entrega"
+        movimento_visual = movimentacao_ferramenta_state.get("movimento_visual")
+        try:
+            resultado = movimentar_ferramenta(
+                dados["movimento_id"],
+                dados["ferramenta_id"],
+                dados["tipo"],
+                dados["quantidade"],
+                novo_responsavel_id=dados["novo_responsavel_id"],
+                destino_novo=dados["destino_novo"],
+                observacao=dados["observacao"],
+                idempotency_key=dados["idempotency_key"],
+                user=usuario,
+            )
+            if repo.is_offline_queued(resultado):
+                toast(MENSAGEM_MOVIMENTACAO_OFFLINE, error=True)
+                return
+
+            dlg_movimentar_ferramenta.open = False
+            mensagem = "Movimentação da ferramenta concluída com sucesso."
+            if isinstance(resultado, dict) and resultado.get("mensagem"):
+                mensagem = str(resultado["mensagem"])
+            toast(mensagem)
+            try:
+                atualizar_telas_apos_movimentacao(resultado, contexto, movimento_visual)
+            except Exception as ex:
+                if contexto == "detalhe":
+                    dlg_det.open = True
+                toast(
+                    f"Movimentação concluída, mas não foi possível atualizar todas as telas: {ex}",
+                    error=True,
+                )
+        except Exception as ex:
+            if erro_conexao_movimentacao(ex):
+                toast(MENSAGEM_MOVIMENTACAO_OFFLINE, error=True)
+            else:
+                toast(f"Não foi possível movimentar a ferramenta: {ex}", error=True)
+        finally:
+            definir_envio_movimentacao(False)
+
+    btn_cancelar_movimentacao = ft.TextButton(
+        "Cancelar",
+        icon=ft.Icons.CLOSE,
+        on_click=fechar_dialogo_movimentacao,
+    )
+
+    resumo_confirmacao_final_movimentacao = ft.Text("", selectable=True)
+
+    def fechar_confirmacao_final_movimentacao(e=None):
+        dlg_confirmacao_final_movimentacao.open = False
+        page.update()
+
+    def abrir_confirmacao_final_movimentacao(e=None):
+        dados = obter_dados_movimentacao_validos()
+        if not dados:
+            return
+        movimentacao_ferramenta_state["dados_confirmados"] = dados
+        atualizar_resumo_operacao_movimentacao()
+        resumo_confirmacao_final_movimentacao.value = movimentacao_resumo_operacao.value
+        dlg_confirmacao_final_movimentacao.open = True
+        page.update()
+
+    def confirmar_movimentacao_apos_resumo(e=None):
+        if not definir_envio_movimentacao(True):
+            return
+        dlg_confirmacao_final_movimentacao.open = False
+        page.update()
+        executar_operacao_ui(executar_movimentacao_ferramenta)
+
+    dlg_confirmacao_final_movimentacao = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Confirmar movimentação"),
+        content=ft.Column(
+            [
+                ft.Text("Revise o resumo abaixo antes de concluir:"),
+                resumo_confirmacao_final_movimentacao,
+            ],
+            tight=True,
+            spacing=8,
+        ),
+        actions=[
+            ft.TextButton("Cancelar", on_click=fechar_confirmacao_final_movimentacao),
+            ft.Button(
+                "Confirmar movimentação",
+                icon=ft.Icons.CHECK,
+                on_click=confirmar_movimentacao_apos_resumo,
+            ),
+        ],
+    )
+    if dlg_confirmacao_final_movimentacao not in page.overlay:
+        page.overlay.append(dlg_confirmacao_final_movimentacao)
+
+    btn_confirmar_movimentacao = ft.Button(
+        "Confirmar movimentação",
+        icon=ft.Icons.SWAP_HORIZ,
+        on_click=abrir_confirmacao_final_movimentacao,
+    )
+
+    dlg_movimentar_ferramenta = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Movimentar ferramenta"),
+        content=ft.Container(
+            width=520,
+            content=ft.Column(
+                [
+                    movimentacao_ferramenta_nome,
+                    movimentacao_ferramenta_resumo,
+                    movimentacao_responsavel_atual,
+                    movimentacao_quantidade_selecionada,
+                    movimentacao_quantidade,
+                    movimentacao_tipo,
+                    movimentacao_novo_responsavel,
+                    movimentacao_destino,
+                    movimentacao_observacao,
+                    movimentacao_resumo_operacao,
+                ],
+                spacing=10,
+                tight=True,
+                scroll=ft.ScrollMode.AUTO,
+            ),
+        ),
+        actions=[
+            btn_cancelar_movimentacao,
+            movimentacao_progress,
+            btn_confirmar_movimentacao,
+        ],
+    )
+    if dlg_movimentar_ferramenta not in page.overlay:
+        page.overlay.append(dlg_movimentar_ferramenta)
+
+    def abrir_dialogo_movimentar_ferramenta(
+        movimento_id,
+        item: dict,
+        *,
+        modo: str = "server",
+        movimento_visual: dict | None = None,
+        contexto: str = "entrega",
+    ):
+        if modo != "server" or str(movimento_id).startswith("offline"):
+            toast(MENSAGEM_MOVIMENTACAO_OFFLINE, error=True)
+            return
+        if usuario.get("role") not in ("ADMIN", "SUPERVISOR"):
+            toast("Você não tem permissão para movimentar ferramentas.", error=True)
+            return
+
+        saldo_atual = saldo_atual_item_movimento(item)
+        if saldo_atual <= 0:
+            toast("A ferramenta não possui saldo disponível para movimentação.", error=True)
+            return
+        quantidade_selecionada = inteiro_nao_negativo(item.get("quantidade_selecionada"))
+        if contexto == "entrega" and quantidade_selecionada <= 0:
+            toast("Selecione pelo menos uma unidade desta ferramenta para movimentar.", error=True)
+            return
+        if contexto != "entrega" and quantidade_selecionada <= 0:
+            quantidade_selecionada = saldo_atual
+
+        try:
+            responsaveis = normalizar_lista_responsaveis(listar_responsaveis_ativos(user=usuario))
+        except Exception as ex:
+            if erro_conexao_movimentacao(ex):
+                toast(MENSAGEM_MOVIMENTACAO_OFFLINE, error=True)
+            else:
+                toast(f"Não foi possível carregar os responsáveis ativos: {ex}", error=True)
+            return
+
+        ferramenta_id = int(item.get("ferramenta_id") or 0)
+        ferramenta_nome = item.get("ferramenta_nome") or f"Ferramenta #{ferramenta_id}"
+        movimento_visual = dict(movimento_visual or {})
+        responsavel_atual_id = (
+            item.get("responsavel_atual_id")
+            or item.get("responsavel_id")
+            or item.get("jardineiro_id")
+            or movimento_visual.get("jardineiro_id")
+            or movimento_visual.get("responsavel_id")
+        )
+        responsavel_atual_nome = (
+            item.get("responsavel_atual_nome")
+            or item.get("responsavel_nome")
+            or item.get("jardineiro_nome")
+            or movimento_visual.get("jardineiro_nome")
+            or entrega_movimento_id.get("jardineiro_nome")
+            or ""
+        )
+        destino_atual = (
+            item.get("destino_atual")
+            or item.get("destino")
+            or movimento_visual.get("destino_atual")
+            or movimento_visual.get("destino")
+            or movimento_visual.get("local_obra")
+            or ""
+        )
+
+        try:
+            responsavel_atual_id = int(responsavel_atual_id or 0) or None
+        except (TypeError, ValueError):
+            responsavel_atual_id = None
+
+        mapa_responsaveis = {int(responsavel["id"]): responsavel for responsavel in responsaveis}
+        opcoes_responsaveis = []
+        for responsavel in responsaveis:
+            uid = int(responsavel["id"])
+            if responsavel_atual_id is not None and uid == responsavel_atual_id:
+                continue
+            opcoes_responsaveis.append(
+                ft.dropdown.Option(
+                    str(uid),
+                    formatar_label_responsavel(responsavel),
+                    style=estilo_opcao_dropdown_movimentacao(),
+                )
+            )
+
+        movimentacao_ferramenta_state.update(
+            {
+                "movimento_id": int(movimento_id),
+                "ferramenta_id": ferramenta_id,
+                "ferramenta_nome": ferramenta_nome,
+                "saldo_atual": saldo_atual,
+                "quantidade_selecionada": quantidade_selecionada,
+                "responsavel_atual_id": responsavel_atual_id,
+                "responsavel_atual_nome": responsavel_atual_nome,
+                "destino_atual": destino_atual,
+                "idempotency_key": str(uuid4()),
+                "enviando": False,
+                "responsaveis": mapa_responsaveis,
+                "contexto": contexto,
+                "movimento_visual": movimento_visual or None,
+                "dados_confirmados": None,
+            }
+        )
+
+        qtd_coletada = inteiro_nao_negativo(item.get("qtd_coletada"))
+        qtd_entregue = inteiro_nao_negativo(item.get("qtd_entregue"))
+        qtd_transferida_entrada = inteiro_nao_negativo(item.get("qtd_transferida_entrada"))
+        qtd_transferida_saida = inteiro_nao_negativo(item.get("qtd_transferida_saida"))
+        partes_resumo = [f"Saldo atual: {saldo_atual}", f"Entregue inicialmente: {qtd_coletada}"]
+        if qtd_transferida_entrada > 0:
+            partes_resumo.append(f"Recebido por transferência: {qtd_transferida_entrada}")
+        if qtd_entregue > 0:
+            partes_resumo.append(f"Devolvido: {qtd_entregue}")
+        if qtd_transferida_saida > 0:
+            partes_resumo.append(f"Transferido: {qtd_transferida_saida}")
+
+        movimentacao_ferramenta_nome.value = ferramenta_nome
+        movimentacao_ferramenta_resumo.value = " • ".join(partes_resumo)
+        movimentacao_responsavel_atual.value = (
+            f"Responsável atual: {responsavel_atual_nome or '-'}"
+            + (f" • Destino atual: {destino_atual}" if destino_atual else "")
+        )
+        movimentacao_quantidade_selecionada.value = (
+            f"Quantidade selecionada: {quantidade_selecionada}"
+        )
+        movimentacao_quantidade.value = str(quantidade_selecionada)
+        movimentacao_tipo.value = "TRANSFERIR"
+        movimentacao_novo_responsavel.value = None
+        movimentacao_tipo.options = [
+            ft.dropdown.Option(chave, texto, style=estilo_opcao_dropdown_movimentacao())
+            for chave, texto in MOVIMENTACAO_TIPO_OPTIONS
+        ]
+        movimentacao_novo_responsavel.options = opcoes_responsaveis
+        movimentacao_destino.value = ""
+        movimentacao_observacao.value = ""
+        aplicar_estilo_dropdown_movimentacao(movimentacao_tipo)
+        aplicar_estilo_dropdown_movimentacao(movimentacao_novo_responsavel)
+        atualizar_campos_dialogo_movimentacao()
+        definir_envio_movimentacao(False)
+        if contexto == "detalhe":
+            dlg_det.open = False
+        dlg_movimentar_ferramenta.open = True
+        page.update()
+
     def limpar_estado_entrega(status_msg: str = ""):
-        entrega_movimento_id["id"] = None
-        entrega_movimento_id["modo"] = None
+        entrega_movimento_id.clear()
+        entrega_movimento_id.update({"id": None, "modo": None})
         entrega_qtd_map.clear()
         dropdown_entrega_abertos.value = None
         btn_salvar_entrega.disabled = True
@@ -4285,56 +5988,213 @@ def main(page: ft.Page):
             return
 
         for it in itens:
-            fid = it["ferramenta_id"]
+            fid = int(it["ferramenta_id"])
             nome = it["ferramenta_nome"]
             cat = it.get("ferramenta_categoria") or "Sem categoria"
-            qtd_coletada = int(it["qtd_coletada"] or 0)
-
-            qtd_entregue_atual = int(entrega_qtd_map.get(fid, int(it["qtd_entregue"] or 0)))
+            qtd_coletada = inteiro_nao_negativo(it.get("qtd_coletada"))
+            qtd_transferida_entrada = inteiro_nao_negativo(it.get("qtd_transferida_entrada"))
+            qtd_transferida_saida = inteiro_nao_negativo(it.get("qtd_transferida_saida"))
+            maximo_devolucao = max(
+                0,
+                qtd_coletada + qtd_transferida_entrada - qtd_transferida_saida,
+            )
+            qtd_entregue_servidor = inteiro_nao_negativo(it.get("qtd_entregue"))
+            saldo_servidor = saldo_atual_item_movimento(it)
+            maximo_selecao = min(maximo_devolucao, saldo_servidor)
+            qtd_entregue_atual = limitar_quantidade_selecionada(
+                entrega_qtd_map.get(fid, qtd_entregue_servidor),
+                maximo_selecao,
+            )
             entrega_qtd_map[fid] = qtd_entregue_atual
+            saldo_visual = saldo_servidor
 
             qtd_txt = ft.Text(str(qtd_entregue_atual), width=30, text_align=ft.TextAlign.CENTER)
+            saldo_txt = ft.Text(f"Saldo: {saldo_visual}", size=11, color=ft.Colors.WHITE)
+            botao_movimentacao_ref = {"controle": None}
+            botoes_quantidade_ref = {"mais": None, "menos": None}
 
-            def make_plus(fid_local: int, maximo: int, txt: ft.Text):
+            def make_plus(
+                fid_local: int,
+                maximo: int,
+                saldo_servidor_local: int,
+                txt: ft.Text,
+                saldo_controle: ft.Text,
+                botao_ref: dict,
+                botoes_ref: dict,
+            ):
                 def _plus(e):
                     atual = int(entrega_qtd_map.get(fid_local, 0))
-                    novo = min(maximo, atual + 1)
+                    novo = limitar_quantidade_selecionada(atual + 1, maximo)
                     entrega_qtd_map[fid_local] = novo
                     txt.value = str(novo)
+                    saldo_controle.value = f"Saldo: {saldo_servidor_local}"
+                    botao = botao_ref.get("controle")
+                    if botao is not None:
+                        botao.disabled = not botao_movimentacao_item_habilitado(
+                            novo,
+                            saldo_servidor_local,
+                            usuario_autorizado=True,
+                        )
+                    if botoes_ref.get("mais") is not None:
+                        botoes_ref["mais"].disabled = novo >= maximo
+                    if botoes_ref.get("menos") is not None:
+                        botoes_ref["menos"].disabled = novo <= 0
                     page.update()
                 return _plus
 
-            def make_minus(fid_local: int, txt: ft.Text):
+            def make_minus(
+                fid_local: int,
+                saldo_servidor_local: int,
+                txt: ft.Text,
+                saldo_controle: ft.Text,
+                botao_ref: dict,
+                botoes_ref: dict,
+                maximo: int,
+            ):
                 def _minus(e):
                     atual = int(entrega_qtd_map.get(fid_local, 0))
                     novo = max(0, atual - 1)
                     entrega_qtd_map[fid_local] = novo
                     txt.value = str(novo)
+                    saldo_controle.value = f"Saldo: {saldo_servidor_local}"
+                    botao = botao_ref.get("controle")
+                    if botao is not None:
+                        botao.disabled = not botao_movimentacao_item_habilitado(
+                            novo,
+                            saldo_servidor_local,
+                            usuario_autorizado=True,
+                        )
+                    if botoes_ref.get("mais") is not None:
+                        botoes_ref["mais"].disabled = novo >= maximo
+                    if botoes_ref.get("menos") is not None:
+                        botoes_ref["menos"].disabled = novo <= 0
                     page.update()
                 return _minus
 
             indicador = ft.Container(
-                content=ft.Text(f"Entregue: {qtd_coletada}", size=11, color=ft.Colors.WHITE),
+                content=saldo_txt,
                 padding=ft.Padding.symmetric(horizontal=10, vertical=4),
-                bgcolor=ft.Colors.BLUE_600,
+                bgcolor=ft.Colors.GREEN_700 if saldo_servidor > 0 else ft.Colors.GREY_600,
                 border_radius=999,
             )
 
+            detalhes_quantidades = [
+                f"Entrega inicial: {qtd_coletada}",
+                f"Devolvido: {qtd_entregue_servidor}",
+            ]
+            if qtd_transferida_entrada > 0:
+                detalhes_quantidades.append(
+                    f"Recebido por transferência: {qtd_transferida_entrada}"
+                )
+            if qtd_transferida_saida > 0:
+                detalhes_quantidades.append(f"Transferido: {qtd_transferida_saida}")
+
+            item_movimentacao = dict(it)
+            item_movimentacao["saldo_atual"] = saldo_servidor
+
+            def make_movimentar(item_local: dict):
+                def _movimentar(e):
+                    modo_atual = entrega_movimento_id.get("modo") or "server"
+                    if modo_atual != "server":
+                        toast(MENSAGEM_MOVIMENTACAO_OFFLINE, error=True)
+                        return
+                    movimento_visual = {
+                        "id": entrega_movimento_id.get("id"),
+                        "jardineiro_id": entrega_movimento_id.get("jardineiro_id"),
+                        "jardineiro_nome": entrega_movimento_id.get("jardineiro_nome"),
+                        "destino": entrega_movimento_id.get("destino"),
+                    }
+                    item_modal = dict(item_local)
+                    item_modal["quantidade_selecionada"] = inteiro_nao_negativo(
+                        entrega_qtd_map.get(int(item_local.get("ferramenta_id") or 0))
+                    )
+                    abrir_dialogo_movimentar_ferramenta(
+                        entrega_movimento_id.get("id"),
+                        item_modal,
+                        modo=modo_atual,
+                        movimento_visual=movimento_visual,
+                        contexto="entrega",
+                    )
+                return _movimentar
+
+            btn_movimentar_item = None
+            if usuario.get("role") in ("ADMIN", "SUPERVISOR"):
+                btn_movimentar_item = ft.IconButton(
+                    icon=ft.Icons.SWAP_HORIZ,
+                    tooltip="Movimentar ferramenta",
+                    on_click=make_movimentar(item_movimentacao),
+                    disabled=not botao_movimentacao_item_habilitado(
+                        qtd_entregue_atual,
+                        saldo_servidor,
+                        usuario_autorizado=True,
+                    ),
+                )
+                botao_movimentacao_ref["controle"] = btn_movimentar_item
+
+            btn_menos_quantidade = ft.IconButton(
+                icon=ft.Icons.REMOVE,
+                disabled=qtd_entregue_atual <= 0,
+                on_click=make_minus(
+                    fid,
+                    saldo_servidor,
+                    qtd_txt,
+                    saldo_txt,
+                    botao_movimentacao_ref,
+                    botoes_quantidade_ref,
+                    maximo_selecao,
+                ),
+            )
+            btn_mais_quantidade = ft.IconButton(
+                icon=ft.Icons.ADD,
+                disabled=maximo_selecao <= 0 or qtd_entregue_atual >= maximo_selecao,
+                on_click=make_plus(
+                    fid,
+                    maximo_selecao,
+                    saldo_servidor,
+                    qtd_txt,
+                    saldo_txt,
+                    botao_movimentacao_ref,
+                    botoes_quantidade_ref,
+                ),
+            )
+            botoes_quantidade_ref["menos"] = btn_menos_quantidade
+            botoes_quantidade_ref["mais"] = btn_mais_quantidade
+
             card = ft.Container(
-                content=ft.Row(
+                content=ft.Column(
                     [
-                        ft.Column(
-                            [ft.Text(nome, weight="bold"), ft.Text(cat, size=12, color=ft.Colors.GREY_600)],
-                            expand=True,
-                            spacing=2,
+                        ft.Row(
+                            [
+                                ft.Column(
+                                    [
+                                        ft.Text(nome, weight="bold"),
+                                        ft.Text(cat, size=12, color=ft.Colors.GREY_600),
+                                        ft.Text(
+                                            " • ".join(detalhes_quantidades),
+                                            size=11,
+                                            color=ft.Colors.GREY_600,
+                                        ),
+                                    ],
+                                    expand=True,
+                                    spacing=2,
+                                ),
+                                indicador,
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
-                        indicador,
-                        ft.IconButton(icon=ft.Icons.REMOVE, on_click=make_minus(fid, qtd_txt)),
-                        qtd_txt,
-                        ft.IconButton(icon=ft.Icons.ADD, on_click=make_plus(fid, qtd_coletada, qtd_txt)),
+                        ft.Row(
+                            [
+                                *([btn_movimentar_item] if btn_movimentar_item else []),
+                                btn_menos_quantidade,
+                                qtd_txt,
+                                btn_mais_quantidade,
+                            ],
+                            alignment=ft.MainAxisAlignment.END,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
                     ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=8,
                 ),
                 padding=12,
                 border=ft.Border.all(1, ft.Colors.GREY_200),
@@ -4356,8 +6216,8 @@ def main(page: ft.Page):
         busca_coleta.value = ""
         busca_coleta_state["texto_aplicado"] = ""
 
-        entrega_movimento_id["id"] = None
-        entrega_movimento_id["modo"] = None
+        entrega_movimento_id.clear()
+        entrega_movimento_id.update({"id": None, "modo": None})
         entrega_qtd_map.clear()
         entrega_status.value = mensagem_entrega or ""
         obs_entrega.value = ""
@@ -4371,8 +6231,8 @@ def main(page: ft.Page):
 
     def carregar_entrega_value(value: str | None):
         if not value:
-            entrega_movimento_id["id"] = None
-            entrega_movimento_id["modo"] = None
+            entrega_movimento_id.clear()
+            entrega_movimento_id.update({"id": None, "modo": None})
             entrega_qtd_map.clear()
             entrega_status.value = ""
             obs_entrega.value = ""
@@ -4399,8 +6259,15 @@ def main(page: ft.Page):
                 page.update()
                 return
 
-            entrega_movimento_id["id"] = local_id
-            entrega_movimento_id["modo"] = "offline_local"
+            entrega_movimento_id.clear()
+            entrega_movimento_id.update(
+                {
+                    "id": local_id,
+                    "modo": "offline_local",
+                    "jardineiro_nome": movimento.get("jardineiro_nome") or "",
+                    "destino": movimento.get("destino") or movimento.get("local_obra") or "",
+                }
+            )
             entrega_status.value = (
                 f"Coleta offline para {movimento.get('jardineiro_nome') or '-'} "
                 f"(Entrega: {fmt_dt_br(movimento.get('dt_coleta_local')) or '-'})"
@@ -4440,8 +6307,16 @@ def main(page: ft.Page):
             carregar_entrega_value(None)
             return
 
-        entrega_movimento_id["id"] = mid
-        entrega_movimento_id["modo"] = "server"
+        entrega_movimento_id.clear()
+        entrega_movimento_id.update(
+            {
+                "id": mid,
+                "modo": "server",
+                "jardineiro_id": mv.get("jardineiro_id") or mv.get("responsavel_id"),
+                "jardineiro_nome": mv.get("jardineiro_nome") or "",
+                "destino": mv.get("destino") or mv.get("local_obra") or "",
+            }
+        )
         entrega_status.value = f"Coleta para #{mid} - {mv['jardineiro_nome']} (Entrega: {fmt_dt_br(mv.get('dt_coleta'))})"
 
         entrega_qtd_map.clear()
@@ -4823,21 +6698,21 @@ def main(page: ft.Page):
             mid = entrega_movimento_id["id"]
             if not mid:
                 toast("Nenhuma entrega carregada.", error=True)
-                return
+                return False
 
             entregas_atuais = normalizar_mapa_int(entrega_qtd_map)
             if entrega_movimento_id.get("modo") == "offline_local":
                 movimento = obter_movimento_offline_local(str(mid))
                 if not movimento:
                     toast("Entrega offline não encontrada.", error=True)
-                    return
+                    return False
                 movimento["entregas"] = entregas_atuais
                 salvar_movimento_offline_local(movimento)
                 entrega_status.value = "Coleta salva offline. Sincronize para enviar ao servidor."
                 render_lista_entrega()
                 avisar_offline_profissional()
                 page.update()
-                return
+                return True
 
             res = salvar_entregas_do_movimento(mid, entregas_atuais)
             if repo.is_offline_queued(res):
@@ -4860,11 +6735,13 @@ def main(page: ft.Page):
                 )
                 cache_snapshot_entrega_atual(int(mid), entregas_atuais)
                 avisar_offline_profissional()
-                return
+                return False
             cache_snapshot_entrega_atual(int(mid), entregas_atuais)
             toast("Coleta salva!")
+            return True
         except Exception as ex:
             toast(str(ex), error=True)
+            return False
 
     btn_salvar_entrega.on_click = lambda e: executar_operacao_ui(on_salvar_entrega, e)
 
@@ -5079,9 +6956,14 @@ def main(page: ft.Page):
                 return
 
             for it in itens_coletados:
-                qc = int(it.get("qtd_coletada") or 0)
+                maximo_devolucao = max(
+                    0,
+                    inteiro_nao_negativo(it.get("qtd_coletada"))
+                    + inteiro_nao_negativo(it.get("qtd_transferida_entrada"))
+                    - inteiro_nao_negativo(it.get("qtd_transferida_saida")),
+                )
                 qe = int(entregas_atuais.get(it["ferramenta_id"], int(it.get("qtd_entregue") or 0)))
-                if qe < qc:
+                if qe < maximo_devolucao:
                     faltando_previsto.append(it)
 
             justificativa_falta = None
@@ -5170,7 +7052,10 @@ def main(page: ft.Page):
                 mensagem_finalizacao = "Coleta finalizada com sucesso."
             else:
                 nomes = ", ".join(
-                    [f"{it['ferramenta_nome']} ({it['qtd_coletada'] - it['qtd_entregue']})" for it in faltando]
+                    [
+                        f"{it['ferramenta_nome']} ({saldo_atual_item_movimento(it)})"
+                        for it in faltando
+                    ]
                 )
                 toast("Finalizado: PENDENTE", error=True)
                 entrega_status.value = f"Finalizado: PENDENTE (faltando: {nomes})"
@@ -5576,14 +7461,197 @@ def main(page: ft.Page):
     EVENTOS_MOVIMENTO_LABELS = {
         "SOLICITACAO_CRIADA": "Solicitação criada",
         "SOLICITACAO_APROVADA": "Solicitação aprovada",
+        "PEDIDO_CRIADO": "Pedido criado",
         "ENTREGA_INICIADA": "Entrega iniciada",
         "ENTREGA_FINALIZADA": "Entrega finalizada",
         "COLETA_INICIADA": "Coleta iniciada",
         "COLETA_FINALIZADA": "Coleta finalizada",
         "PEDIDO_REABERTO": "Pedido reaberto",
         "PEDIDO_EDITADO": "Pedido editado",
+        "ITEM_ADICIONADO": "Item adicionado",
+        "ITEM_REMOVIDO": "Item removido",
+        "QUANTIDADE_ITEM_ALTERADA": "Quantidade alterada",
+        "STATUS_RECALCULADO": "Status recalculado",
         "REGULARIZACAO_ITEM": "Regularização de item",
+        "FERRAMENTA_TRANSFERIDA": "Ferramenta transferida",
+        "FERRAMENTA_RECEBIDA_TRANSFERENCIA": "Ferramenta recebida por transferência",
+        "FERRAMENTA_DEVOLVIDA_PARCIAL": "Ferramenta devolvida parcialmente",
+        "DESTINO_FERRAMENTA_ALTERADO": "Destino da ferramenta alterado",
+        "RESPONSAVEL_FERRAMENTA_ALTERADO": "Responsável da ferramenta alterado",
     }
+
+    def dados_ferramenta_evento(evento: dict) -> dict:
+        dados = evento.get("dados_ferramenta") or evento.get("ferramenta_evento")
+        if isinstance(dados, str):
+            try:
+                dados = json.loads(dados)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                dados = None
+        return dados if isinstance(dados, dict) else {}
+
+    def primeiro_dado_evento(dados: dict, evento: dict, *chaves, padrao=None):
+        for chave in chaves:
+            valor = dados.get(chave)
+            if valor not in (None, ""):
+                return valor
+            valor = evento.get(chave)
+            if valor not in (None, ""):
+                return valor
+        return padrao
+
+    def formatar_quantidade_ferramenta(quantidade) -> tuple[int, str]:
+        qtd = inteiro_nao_negativo(quantidade)
+        return qtd, "unidade" if qtd == 1 else "unidades"
+
+    def formatar_evento_ferramenta_estruturado(
+        evento: dict,
+        movimento_exibido_id: int | None,
+    ) -> str | None:
+        dados = dados_ferramenta_evento(evento)
+        if not dados:
+            return None
+
+        tipo = (evento.get("tipo_evento") or dados.get("tipo_evento") or "").strip().upper()
+        ferramenta_nome = str(
+            primeiro_dado_evento(
+                dados,
+                evento,
+                "ferramenta_nome",
+                padrao="Ferramenta",
+            )
+        )
+        quantidade, unidade = formatar_quantidade_ferramenta(
+            primeiro_dado_evento(dados, evento, "quantidade", "quantidade_movimentada", padrao=0)
+        )
+        responsavel_anterior = str(
+            primeiro_dado_evento(
+                dados,
+                evento,
+                "responsavel_anterior_nome",
+                "jardineiro_anterior_nome",
+                padrao="-",
+            )
+        )
+        responsavel_novo = str(
+            primeiro_dado_evento(
+                dados,
+                evento,
+                "responsavel_novo_nome",
+                "jardineiro_novo_nome",
+                padrao="-",
+            )
+        )
+        destino_anterior = str(
+            primeiro_dado_evento(dados, evento, "destino_anterior", padrao="-")
+        )
+        destino_novo = str(
+            primeiro_dado_evento(dados, evento, "destino_novo", padrao="-")
+        )
+        executor = str(
+            primeiro_dado_evento(
+                dados,
+                evento,
+                "usuario_executor_nome",
+                "executor_nome",
+                "usuario_nome",
+                padrao="-",
+            )
+        )
+        observacao = str(
+            primeiro_dado_evento(dados, evento, "observacao", padrao="") or ""
+        ).strip()
+
+        def id_evento(*chaves) -> int | None:
+            valor = primeiro_dado_evento(dados, evento, *chaves)
+            try:
+                valor = int(valor or 0)
+            except (TypeError, ValueError):
+                valor = 0
+            return valor if valor > 0 else None
+
+        movimento_origem_id = id_evento("movimento_origem_id")
+        movimento_destino_id = id_evento("movimento_destino_id")
+        try:
+            movimento_exibido_id = int(movimento_exibido_id or 0) or None
+        except (TypeError, ValueError):
+            movimento_exibido_id = None
+
+        executor_ja_descrito = False
+        if tipo in {"FERRAMENTA_TRANSFERIDA", "FERRAMENTA_RECEBIDA_TRANSFERENCIA"}:
+            exibindo_destino = (
+                movimento_exibido_id is not None
+                and movimento_destino_id is not None
+                and movimento_exibido_id == movimento_destino_id
+                and movimento_exibido_id != movimento_origem_id
+            )
+            if tipo == "FERRAMENTA_RECEBIDA_TRANSFERENCIA" or exibindo_destino:
+                origem_texto = (
+                    f" do movimento #{movimento_origem_id}"
+                    if movimento_origem_id
+                    else ""
+                )
+                texto = (
+                    f"{quantidade} {unidade} de {ferramenta_nome} recebida"
+                    f"{'s' if quantidade != 1 else ''} por transferência{origem_texto}, "
+                    f"anteriormente sob responsabilidade de {responsavel_anterior}"
+                )
+            else:
+                texto = (
+                    f"{quantidade} {unidade} de {ferramenta_nome} transferida"
+                    f"{'s' if quantidade != 1 else ''} de {responsavel_anterior} "
+                    f"para {responsavel_novo}"
+                )
+                if movimento_destino_id:
+                    texto += f" no movimento #{movimento_destino_id}"
+            if destino_novo != "-":
+                texto += f", com destino {destino_novo}"
+        elif tipo == "FERRAMENTA_DEVOLVIDA_PARCIAL":
+            texto = (
+                f"{quantidade} {unidade} de {ferramenta_nome} devolvida"
+                f"{'s' if quantidade != 1 else ''} parcialmente ao estoque "
+                f"por {responsavel_anterior}"
+            )
+            if executor != "-":
+                texto += f" e confirmada{'s' if quantidade != 1 else ''} por {executor}"
+                executor_ja_descrito = True
+        elif tipo == "DESTINO_FERRAMENTA_ALTERADO":
+            exibindo_destino = (
+                movimento_exibido_id is not None
+                and movimento_destino_id is not None
+                and movimento_exibido_id == movimento_destino_id
+                and movimento_exibido_id != movimento_origem_id
+            )
+            if exibindo_destino:
+                origem_texto = (
+                    f" do movimento #{movimento_origem_id}"
+                    if movimento_origem_id
+                    else ""
+                )
+                texto = (
+                    f"{quantidade} {unidade} de {ferramenta_nome} recebida"
+                    f"{'s' if quantidade != 1 else ''}{origem_texto} no destino {destino_novo}"
+                )
+            else:
+                texto = (
+                    f"Destino de {ferramenta_nome} alterado de {destino_anterior} "
+                    f"para {destino_novo}"
+                )
+        elif tipo == "RESPONSAVEL_FERRAMENTA_ALTERADO":
+            prefixo_quantidade = f"{quantidade} {unidade} de " if quantidade > 0 else ""
+            texto = (
+                f"Responsável por {prefixo_quantidade}{ferramenta_nome} alterado "
+                f"de {responsavel_anterior} para {responsavel_novo}"
+            )
+            if destino_novo != "-":
+                texto += f", com destino {destino_novo}"
+        else:
+            return None
+
+        if executor != "-" and not executor_ja_descrito:
+            texto += f" por {executor}"
+        if observacao:
+            texto += f". Observação: {observacao}"
+        return texto
 
     def adicionar_auditoria_movimento(movimento_id: int | None, offline: bool = False):
         det_list.controls.append(ft.Divider())
@@ -5627,9 +7695,16 @@ def main(page: ft.Page):
             quando = formatar_data_br(evento.get("criado_em")) or "-"
             usuario_evento = evento.get("usuario_nome") or "-"
             detalhes = (evento.get("detalhes") or "").strip()
-            texto = f"{quando} — {label} por {usuario_evento}"
-            if detalhes:
-                texto = f"{texto}. {detalhes}"
+            evento_estruturado = formatar_evento_ferramenta_estruturado(
+                evento,
+                movimento_id,
+            )
+            if evento_estruturado:
+                texto = f"{quando} — {evento_estruturado}"
+            else:
+                texto = f"{quando} — {label} por {usuario_evento}"
+                if detalhes:
+                    texto = f"{texto}. {detalhes}"
             det_list.controls.append(
                 ft.Text(
                     texto,
@@ -5737,7 +7812,14 @@ def main(page: ft.Page):
             det_obs.value = f"Observação: {mv.get('observacao') or '-'}"
 
             itens = listar_itens_movimento_detalhado_cached(mv_id, user=usuario)
-            itens = [it for it in itens if int(it.get("qtd_coletada") or 0) > 0]
+            itens = [
+                it
+                for it in itens
+                if (
+                    inteiro_nao_negativo(it.get("qtd_coletada"))
+                    + inteiro_nao_negativo(it.get("qtd_transferida_entrada"))
+                ) > 0
+            ]
             det_resumo.value = f"Itens registrados: {len(itens)}"
 
             if not itens:
@@ -5747,6 +7829,15 @@ def main(page: ft.Page):
                     fid = int(it.get("ferramenta_id"))
                     st = (it.get("status_calc") or "PENDENTE").upper()
                     reg_em = it.get("regularizado_em")
+                    qtd_coletada = inteiro_nao_negativo(it.get("qtd_coletada"))
+                    qtd_entregue = inteiro_nao_negativo(it.get("qtd_entregue"))
+                    qtd_transferida_entrada = inteiro_nao_negativo(
+                        it.get("qtd_transferida_entrada")
+                    )
+                    qtd_transferida_saida = inteiro_nao_negativo(
+                        it.get("qtd_transferida_saida")
+                    )
+                    saldo_atual = saldo_atual_item_movimento(it)
 
                     if st == "OK":
                         st_bg = ft.Colors.GREEN_600
@@ -5771,6 +7862,22 @@ def main(page: ft.Page):
                         extra.append(
                             ft.Text(
                                 f"Regularizado em: {formatar_data_br(reg_em)}",
+                                size=11,
+                                color=ft.Colors.GREY_600,
+                            )
+                        )
+                    if qtd_transferida_entrada > 0:
+                        extra.append(
+                            ft.Text(
+                                f"Recebido por transferência: {qtd_transferida_entrada}",
+                                size=11,
+                                color=ft.Colors.GREY_600,
+                            )
+                        )
+                    if qtd_transferida_saida > 0:
+                        extra.append(
+                            ft.Text(
+                                f"Transferido para outro responsável: {qtd_transferida_saida}",
                                 size=11,
                                 color=ft.Colors.GREY_600,
                             )
@@ -5818,6 +7925,44 @@ def main(page: ft.Page):
                             col=campo_tela_inteira,
                         )
 
+                    btn_movimentar_detalhe = None
+                    if saldo_atual > 0 and usuario.get("role") in ("ADMIN", "SUPERVISOR"):
+
+                        def make_movimentar_detalhe(
+                            mv_id_local: int,
+                            item_local: dict,
+                            mv_local: dict,
+                        ):
+                            def _movimentar(e):
+                                abrir_dialogo_movimentar_ferramenta(
+                                    mv_id_local,
+                                    item_local,
+                                    modo="server",
+                                    movimento_visual=mv_local,
+                                    contexto="detalhe",
+                                )
+                            return _movimentar
+
+                        item_movimentacao = dict(it)
+                        item_movimentacao["saldo_atual"] = saldo_atual
+                        btn_movimentar_detalhe = ft.Button(
+                            "Movimentar ferramenta",
+                            icon=ft.Icons.SWAP_HORIZ,
+                            on_click=make_movimentar_detalhe(
+                                mv_id,
+                                item_movimentacao,
+                                dict(mv),
+                            ),
+                            style=estilo_botao_form,
+                            col=campo_tela_inteira,
+                        )
+
+                    acoes_item = [
+                        acao
+                        for acao in (btn_movimentar_detalhe, btn_reg)
+                        if acao is not None
+                    ]
+
                     det_list.controls.append(
                         ft.Container(
                             padding=12,
@@ -5843,8 +7988,8 @@ def main(page: ft.Page):
                                                         overflow=ft.TextOverflow.ELLIPSIS,
                                                     ),
                                                     ft.Text(
-                                                        f"Entrega: {int(it.get('qtd_coletada') or 0)} | "
-                                                        f"Coletado: {int(it.get('qtd_entregue') or 0)}",
+                                                        f"Entrega inicial: {qtd_coletada} | "
+                                                        f"Devolvido: {qtd_entregue} | Saldo atual: {saldo_atual}",
                                                         size=12,
                                                         color=ft.Colors.GREY_700,
                                                         max_lines=1,
@@ -5865,7 +8010,9 @@ def main(page: ft.Page):
                                         run_spacing=8,
                                         vertical_alignment=ft.CrossAxisAlignment.START,
                                     ),
-                                    ft.ResponsiveRow([btn_reg], spacing=8, run_spacing=8) if btn_reg else ft.Container(),
+                                    ft.ResponsiveRow(acoes_item, spacing=8, run_spacing=8)
+                                    if acoes_item
+                                    else ft.Container(),
                                 ],
                                 spacing=8,
                             ),
@@ -6783,10 +8930,16 @@ def main(page: ft.Page):
         parar_auto_refresh_solicitacoes()
         parar_auto_refresh_telas()
         page.controls.clear()
+        with navegacao_loading_lock:
+            navegacao_loading_state["ativo"] = False
+            navegacao_loading_state["overlay"] = None
+            navegacao_loading_state["texto"] = None
+            navegacao_loading_state["nav"] = None
         carregar_config_historico_supervisor()
         atualizar_controle_historico_supervisor()
         aplicar_tema_visual(atualizar=False)
         colors = get_theme_colors()
+        dark = is_dark_mode()
 
         # libera botões travados após login
         btn_add_ferramenta.disabled = not is_admin()
@@ -6822,12 +8975,52 @@ def main(page: ft.Page):
             center_title=False,
             bgcolor=colors["appbar_bg"],
             color=colors["text"] if not is_dark_mode() else None,
-            actions=[sync_badge, btn_sync, btn_help, btn_logout],
+            actions=(
+                [sync_badge, btn_sync]
+                + ([btn_revisar_pendencias_legadas] if is_admin() else [])
+                + [btn_help, btn_logout]
+            ),
         )
 
         atualizar_badge_sync()
 
         main_content = ft.Container(expand=True)
+        loading_navegacao_text = ft.Text(
+            "Carregando...",
+            size=16,
+            weight="bold",
+            color=colors["text_on_image"] if dark else colors["text"],
+            text_align=ft.TextAlign.CENTER,
+        )
+        loading_navegacao_overlay = ft.Container(
+            expand=True,
+            visible=False,
+            bgcolor=ft.Colors.with_opacity(0.38, ft.Colors.BLACK),
+            alignment=ft.Alignment(0, 0),
+            content=ft.Container(
+                width=260,
+                padding=24,
+                border_radius=18,
+                bgcolor=(
+                    ft.Colors.with_opacity(0.9, "#0f1720")
+                    if dark
+                    else ft.Colors.with_opacity(0.96, ft.Colors.WHITE)
+                ),
+                border=None if dark else ft.Border.all(1, colors["card_border"]),
+                content=ft.Column(
+                    [
+                        ft.ProgressRing(width=34, height=34, stroke_width=3),
+                        loading_navegacao_text,
+                    ],
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=14,
+                    tight=True,
+                ),
+            ),
+        )
+        with navegacao_loading_lock:
+            navegacao_loading_state["overlay"] = loading_navegacao_overlay
+            navegacao_loading_state["texto"] = loading_navegacao_text
 
         content = ft.Stack(
             [
@@ -6845,6 +9038,7 @@ def main(page: ft.Page):
                     bgcolor=colors["background_overlay"],
                 ),
                 main_content,
+                loading_navegacao_overlay,
             ],
             expand=True,
         )
@@ -6866,7 +9060,8 @@ def main(page: ft.Page):
         def go_admin(i: int):
             if not navegacao_tabs_lock.acquire(blocking=False):
                 return
-            try:
+
+            def abrir_aba_admin():
                 if i == 0:
                     aba_atual["key"] = "ferramentas"
                     main_content.content = ferramentas_view
@@ -6900,6 +9095,9 @@ def main(page: ft.Page):
                     render_historico()
                 sincronizar_auto_refresh_solicitacoes()
                 page.update()
+
+            try:
+                executar_com_loading("Carregando...", abrir_aba_admin)
             except Exception as ex:
                 print(f"Erro ao abrir aba admin {i}: {ex}")
                 toast("Não foi possível abrir essa aba agora.", error=True)
@@ -6909,7 +9107,8 @@ def main(page: ft.Page):
         def go_supervisor(i: int):
             if not navegacao_tabs_lock.acquire(blocking=False):
                 return
-            try:
+
+            def abrir_aba_supervisor():
                 permissao_anterior = supervisor_pode_ver_historico()
                 permissao_atual = carregar_config_historico_supervisor()
                 atualizar_controle_historico_supervisor()
@@ -6941,6 +9140,9 @@ def main(page: ft.Page):
                     render_historico()
                 sincronizar_auto_refresh_solicitacoes()
                 page.update()
+
+            try:
+                executar_com_loading("Carregando...", abrir_aba_supervisor)
             except Exception as ex:
                 print(f"Erro ao abrir aba supervisor {i}: {ex}")
                 toast("Não foi possível abrir essa aba agora.", error=True)
@@ -6950,7 +9152,8 @@ def main(page: ft.Page):
         def go_jardineiro(i: int):
             if not navegacao_tabs_lock.acquire(blocking=False):
                 return
-            try:
+
+            def abrir_aba_jardineiro():
                 if i == 0:
                     aba_atual["key"] = "solicitacao"
                     main_content.content = solicitacao_view
@@ -6965,6 +9168,9 @@ def main(page: ft.Page):
                     render_historico_solicitacoes()
                 sincronizar_auto_refresh_solicitacoes()
                 page.update()
+
+            try:
+                executar_com_loading("Carregando...", abrir_aba_jardineiro)
             except Exception as ex:
                 print(f"Erro ao abrir aba jardineiro {i}: {ex}")
                 toast("Não foi possível abrir essa aba agora.", error=True)
@@ -6987,6 +9193,8 @@ def main(page: ft.Page):
                 label_padding=ft.Padding.only(top=2),
                 on_change=lambda e: go_admin(e.control.selected_index),
             )
+            with navegacao_loading_lock:
+                navegacao_loading_state["nav"] = nav
             page.add(nav)
             atualizar_badge_solicitacoes_pendentes(atualizar=False)
             go_admin(0)
@@ -7011,6 +9219,8 @@ def main(page: ft.Page):
                 label_padding=ft.Padding.only(top=2),
                 on_change=lambda e: go_supervisor(e.control.selected_index),
             )
+            with navegacao_loading_lock:
+                navegacao_loading_state["nav"] = nav
             page.add(nav)
             atualizar_badge_solicitacoes_pendentes(atualizar=False)
             go_supervisor(0)
@@ -7027,6 +9237,8 @@ def main(page: ft.Page):
                 label_padding=ft.Padding.only(top=2),
                 on_change=lambda e: go_jardineiro(e.control.selected_index),
             )
+            with navegacao_loading_lock:
+                navegacao_loading_state["nav"] = nav
             page.add(nav)
             go_jardineiro(0)
 
@@ -7129,15 +9341,21 @@ def main(page: ft.Page):
                     final_state = "resposta_tardia_ignorada"
                     return
 
-                _log_login(f"resposta recebida | sessao={session_id} payload={u}")
+                try:
+                    u = validar_resposta_login(u)
+                except LoginResponseIncompatibleError:
+                    repo.set_auth_context(None)
+                    raise
 
-                if not u or not isinstance(u, dict) or "id" not in u:
-                    raise Exception(f"Resposta inválida da API: {u}")
+                _log_login(
+                    f"resposta recebida | sessao={session_id} usuario_id={u['id']} "
+                    f"role={u['role']}"
+                )
 
                 usuario["id"] = u["id"]
                 usuario["username"] = u["username"]
                 usuario["role"] = u["role"]
-                repo.set_auth_context(usuario)
+                repo.set_auth_context(u)
                 salvar_preferencia_login()
 
                 atualizar_status_login(

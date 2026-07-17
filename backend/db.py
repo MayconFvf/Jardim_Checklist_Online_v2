@@ -24,6 +24,31 @@ def ensure_column(cur, table: str, col: str, coldef: str):
     if not exists:
         cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coldef}")
 
+
+def ensure_usuarios_login_columns(cur):
+    # Colunas nullable preservam linhas legadas sem inventar credenciais ou perfis.
+    ensure_column(cur, "usuarios", "username", "TEXT")
+    ensure_column(cur, "usuarios", "senha_hash", "TEXT")
+    ensure_column(cur, "usuarios", "role", "TEXT")
+    ensure_column(cur, "usuarios", "ativo", "INTEGER NOT NULL DEFAULT 1")
+    ensure_column(cur, "usuarios", "criado_em", "TEXT")
+
+
+def ensure_default_admin(cur):
+    cur.execute("SELECT 1 FROM usuarios WHERE username=%s LIMIT 1", ("admin",))
+    if cur.fetchone():
+        return False
+
+    try:
+        from .auth import hash_senha
+    except ImportError:
+        from auth import hash_senha
+    cur.execute(
+        "INSERT INTO usuarios (username, senha_hash, role, ativo, criado_em) VALUES (%s, %s, 'ADMIN', 1, %s)",
+        ("admin", hash_senha("1234"), now_iso()),
+    )
+    return True
+
 def init_db():
     with get_conn() as conn:
         cur = conn.cursor()
@@ -49,6 +74,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS movimentos (
             id SERIAL PRIMARY KEY,
             jardineiro_nome TEXT NOT NULL,
+            jardineiro_id INTEGER,
             dt_coleta TEXT NOT NULL,
             dt_entrega TEXT,
             status TEXT NOT NULL DEFAULT 'ABERTO',
@@ -67,8 +93,10 @@ def init_db():
             tipo_evento TEXT NOT NULL,
             usuario_id INTEGER,
             usuario_nome TEXT,
+            usuario_role TEXT,
             criado_em TEXT NOT NULL,
             detalhes TEXT,
+            ferramenta_evento_id BIGINT,
             FOREIGN KEY (movimento_id) REFERENCES movimentos(id) ON DELETE CASCADE
         );
         """)
@@ -98,6 +126,8 @@ def init_db():
             criado_em TEXT
         );
         """)
+        # Precisa ocorrer antes da constraint e da consulta ao admin padrão.
+        ensure_usuarios_login_columns(cur)
                 # garante que a constraint de role aceite JARDINEIRO
         try:
             cur.execute("ALTER TABLE usuarios DROP CONSTRAINT IF EXISTS usuarios_role_check;")
@@ -160,9 +190,12 @@ def init_db():
             movimento_id INTEGER NOT NULL,
             ferramenta_id INTEGER NOT NULL,
             qtd_coletada INTEGER NOT NULL DEFAULT 0,
+            qtd_transferida_entrada INTEGER NOT NULL DEFAULT 0,
             qtd_entregue INTEGER NOT NULL DEFAULT 0,
+            qtd_transferida_saida INTEGER NOT NULL DEFAULT 0,
             status_item TEXT NOT NULL DEFAULT 'PENDENTE',
             obs_item TEXT,
+            destino_atual TEXT,
             regularizado_em TEXT,
             regularizado_obs TEXT,
             UNIQUE(movimento_id, ferramenta_id),
@@ -171,21 +204,40 @@ def init_db():
         );
         """)
 
-        # admin padrao (se nao existir)
-        cur.execute("SELECT 1 FROM usuarios WHERE username=%s LIMIT 1", ("admin",))
-        exists = cur.fetchone()
+        # trilha imutavel e estruturada das movimentacoes individuais
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS movimentos_ferramentas_eventos (
+            id BIGSERIAL PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            movimento_origem_id INTEGER NOT NULL,
+            movimento_destino_id INTEGER,
+            ferramenta_id INTEGER NOT NULL,
+            ferramenta_nome TEXT NOT NULL,
+            tipo_evento TEXT NOT NULL,
+            tipo_movimentacao TEXT NOT NULL,
+            quantidade INTEGER NOT NULL CHECK (quantidade > 0),
+            responsavel_anterior_id INTEGER,
+            responsavel_anterior_nome TEXT,
+            responsavel_novo_id INTEGER,
+            responsavel_novo_nome TEXT,
+            destino_anterior TEXT,
+            destino_novo TEXT,
+            usuario_executor_id INTEGER NOT NULL,
+            usuario_executor_nome TEXT NOT NULL,
+            usuario_executor_role TEXT NOT NULL,
+            observacao TEXT,
+            criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            FOREIGN KEY (movimento_origem_id) REFERENCES movimentos(id),
+            FOREIGN KEY (movimento_destino_id) REFERENCES movimentos(id),
+            FOREIGN KEY (ferramenta_id) REFERENCES ferramentas(id),
+            FOREIGN KEY (responsavel_anterior_id) REFERENCES usuarios(id),
+            FOREIGN KEY (responsavel_novo_id) REFERENCES usuarios(id),
+            FOREIGN KEY (usuario_executor_id) REFERENCES usuarios(id)
+        );
+        """)
 
-        if not exists:
-            # senha_hash voce ja faz no main com hash_senha; aqui vamos criar admin "1234"
-            # IMPORTANTE: voce tem que usar o MESMO hash_senha do auth.py
-            try:
-                from .auth import hash_senha
-            except ImportError:
-                from auth import hash_senha
-            cur.execute(
-                "INSERT INTO usuarios (username, senha_hash, role, ativo, criado_em) VALUES (%s, %s, 'ADMIN', 1, %s)",
-                ("admin", hash_senha("1234"), now_iso()),
-            )
+        # admin padrao (se nao existir)
+        ensure_default_admin(cur)
 
         cur.execute(
             """
@@ -200,9 +252,54 @@ def init_db():
         ensure_column(cur, "ferramentas", "quantidade_total", "INTEGER NOT NULL DEFAULT 1")
         ensure_column(cur, "movimentos", "justificativa_falta", "TEXT")
         ensure_column(cur, "movimentos", "solicitacao_id", "INTEGER")
+        ensure_column(cur, "movimentos", "jardineiro_id", "INTEGER")
+        ensure_column(cur, "movimentos_itens", "qtd_transferida_entrada", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(cur, "movimentos_itens", "qtd_transferida_saida", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(cur, "movimentos_itens", "destino_atual", "TEXT")
+        ensure_column(cur, "movimentos_eventos", "ferramenta_evento_id", "BIGINT")
+        ensure_column(cur, "movimentos_eventos", "usuario_role", "TEXT")
+        ensure_column(cur, "movimentos_ferramentas_eventos", "usuario_executor_role", "TEXT")
         ensure_column(cur, "solicitacoes", "local_obra", "TEXT")
         ensure_column(cur, "solicitacoes", "observacao", "TEXT")
         ensure_column(cur, "solicitacoes", "movimento_id", "INTEGER")
+
+        # Vincula por identidade quando o movimento antigo ainda guarda apenas o nome.
+        cur.execute("""
+            UPDATE movimentos m
+            SET jardineiro_id = u.id
+            FROM usuarios u
+            WHERE m.jardineiro_id IS NULL
+              AND LOWER(BTRIM(m.jardineiro_nome)) = LOWER(BTRIM(u.username))
+              AND u.role = 'JARDINEIRO'
+        """)
+
+        # O destino original das solicitacoes passa a ser o estado inicial do item.
+        cur.execute("""
+            UPDATE movimentos_itens mi
+            SET destino_atual = s.local_obra
+            FROM movimentos m
+            JOIN solicitacoes s ON s.id = m.solicitacao_id
+            WHERE mi.movimento_id = m.id
+              AND mi.destino_atual IS NULL
+              AND s.local_obra IS NOT NULL
+              AND BTRIM(s.local_obra) <> ''
+        """)
+
+        cur.execute("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'movimentos_eventos_ferramenta_evento_fk'
+                      AND conrelid = 'movimentos_eventos'::regclass
+                ) THEN
+                    ALTER TABLE movimentos_eventos
+                    ADD CONSTRAINT movimentos_eventos_ferramenta_evento_fk
+                    FOREIGN KEY (ferramenta_evento_id)
+                    REFERENCES movimentos_ferramentas_eventos(id);
+                END IF;
+            END $$;
+        """)
 
         # indices para reduzir latencia nas rotas mais acessadas
         cur.execute("CREATE INDEX IF NOT EXISTS idx_movimentos_status_id ON movimentos (status, id DESC)")
@@ -213,5 +310,9 @@ def init_db():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_solicitacoes_itens_ferramenta ON solicitacoes_itens (ferramenta_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_alertas_admin_lido_id ON alertas_admin (lido, id DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_movimentos_eventos_movimento_id ON movimentos_eventos (movimento_id, id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_movimentos_jardineiro_id_status ON movimentos (jardineiro_id, status, id DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_mov_ferr_eventos_origem ON movimentos_ferramentas_eventos (movimento_origem_id, criado_em, id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_mov_ferr_eventos_destino ON movimentos_ferramentas_eventos (movimento_destino_id, criado_em, id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_mov_ferr_eventos_ferramenta ON movimentos_ferramentas_eventos (ferramenta_id, criado_em, id)")
         
         conn.commit()
