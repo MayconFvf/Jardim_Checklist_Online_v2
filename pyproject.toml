@@ -1,0 +1,13 @@
+[project]
+name = "p-garden"
+version = "1.0.0"
+description = "Checklist de ferramentas P. Garden"
+
+[tool.flet]
+org = "com.mydevsolutions"
+product = "P. Garden"
+company = "MyDev Solutions"
+copyright = "Copyright (C) 2026 MyDev Solutions"
+
+[tool.flet.app]
+path = "."
